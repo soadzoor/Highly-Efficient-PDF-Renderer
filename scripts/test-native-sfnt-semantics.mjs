@@ -729,6 +729,33 @@ function testCmapValidationAndLimits() {
   expectPdf(() => NativeSfntFont.parse(buildSfnt(repaired4Tables), 0, undefined, "pdf-embedded"),
     "unsupported-font", /glyph array offset/i);
 
+  // A real embedded subset repeated U+0049 with a second, empty glyph.
+  repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: cmapFormat4([
+    [0x41, 1], [0x42, 2], [0x42, 3], [0x43, 4]
+  ]) }]));
+  const duplicateBytes = buildSfnt(repaired4Tables);
+  expectPdf(() => NativeSfntFont.parse(duplicateBytes), "unsupported-font", /overlap or are unsorted/i);
+  const duplicateFont = NativeSfntFont.parse(duplicateBytes, 0, undefined, "pdf-embedded");
+  assert.deepEqual([0x41, 0x42, 0x43, 0x44].map(code => duplicateFont.mapCodePoint(code)), [1, 2, 4, 0],
+    "the first segment containing a code wins");
+  assert.equal(duplicateFont.diagnostics[0].code, "font.sfnt-cmap-segments-normalized");
+  assert.deepEqual([...duplicateFont.getGlyphUnicodeFallback()], [[1, "A"], [2, "B"], [4, "C"]],
+    "shadowed duplicate mappings do not become searchable text");
+
+  repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: cmapFormat4Segments([
+    [0x42, 0x42, 5], [0x40, 0x44, 1], [0x30, 0x30, 6]
+  ]) }]));
+  const unsortedFont = NativeSfntFont.parse(buildSfnt(repaired4Tables), 0, undefined, "pdf-embedded");
+  assert.deepEqual(
+    [0x2f, 0x30, 0x31, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0xffff].map(code => unsortedFont.mapCodePoint(code)),
+    [0, 6, 0, 0, 1, 2, 5, 4, 5, 0, 0],
+    "overlapping and unsorted segments resolve in table order"
+  );
+  assert.equal(unsortedFont.diagnostics[0].code, "font.sfnt-cmap-segments-normalized");
+  repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: cmapFormat4Segments([[0x42, 0x41, 1]]) }]));
+  expectPdf(() => NativeSfntFont.parse(buildSfnt(repaired4Tables), 0, undefined, "pdf-embedded"),
+    "unsupported-font", /overlap or are unsorted/i);
+
   const padded6 = concatenate([cmapFormat6(0x41, [1, 2]), Uint8Array.of(0, 0)]);
   new DataView(padded6.buffer).setUint16(2, padded6.length, false);
   const paddedTables = cloneTables(fixture.tables);
@@ -1116,7 +1143,12 @@ function cmapFormat0(mappings) {
 
 function cmapFormat4(mappings) {
   const pairs = [...mappings].sort((left, right) => left[0] - right[0]);
-  const segments = [...pairs, [0xffff, 0]];
+  return cmapFormat4Segments(pairs.map(([code, glyph]) => [code, code, glyph]));
+}
+
+/** Write `[start, end, firstGlyph]` delta segments in table order, plus the sentinel. */
+function cmapFormat4Segments(segmentRanges) {
+  const segments = [...segmentRanges, [0xffff, 0xffff, 0]];
   const count = segments.length;
   const output = new Uint8Array(16 + count * 8);
   const view = new DataView(output.buffer);
@@ -1131,10 +1163,10 @@ function cmapFormat4(mappings) {
   const startCodes = endCodes + count * 2 + 2;
   const deltas = startCodes + count * 2;
   const ranges = deltas + count * 2;
-  segments.forEach(([code, glyph], index) => {
-    view.setUint16(endCodes + index * 2, code, false);
-    view.setUint16(startCodes + index * 2, code, false);
-    view.setInt16(deltas + index * 2, ((glyph - code + 0x8000) & 0xffff) - 0x8000, false);
+  segments.forEach(([start, end, glyph], index) => {
+    view.setUint16(endCodes + index * 2, end, false);
+    view.setUint16(startCodes + index * 2, start, false);
+    view.setInt16(deltas + index * 2, ((glyph - start + 0x8000) & 0xffff) - 0x8000, false);
     view.setUint16(ranges + index * 2, 0, false);
   });
   return output;

@@ -6,6 +6,15 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Open PDFs whose embedded TrueType fonts have overlapping, duplicated or
+  unsorted format 4 cmap segments instead of failing with "The sfnt format 4
+  cmap segments overlap or are unsorted". Each character now uses the first
+  segment that maps it, matching FreeType and pdf.js, and a
+  `font.sfnt-cmap-segments-normalized` warning is reported. Standalone fonts
+  still reject such tables.
+
 ## [0.2.3] - 2026-11-17
 
 ### Fixed

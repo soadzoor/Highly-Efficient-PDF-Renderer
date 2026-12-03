@@ -4698,12 +4698,14 @@ function createCmapLookup(
     }
     let previousEnd = -1;
     let normalizedSentinel = false;
+    let overlapping = false;
     for (let index = 0; index < segCount; index += 1) {
       const start = boundedU16(view, startCodes + index * 2, subtable);
       const end = boundedU16(view, endCodes + index * 2, subtable);
-      if (start > end || start <= previousEnd) {
+      if (start > end || (start <= previousEnd && validation !== "pdf-embedded")) {
         throw unsupportedFont("The sfnt format 4 cmap segments overlap or are unsorted.");
       }
+      if (start <= previousEnd) overlapping = true;
       previousEnd = end;
       const range = boundedU16(view, rangeOffsets + index * 2, subtable);
       if (range !== 0) {
@@ -4738,6 +4740,15 @@ function createCmapLookup(
       message: "An embedded sfnt format 4 cmap had an invalid terminal offset; its U+FFFF sentinel was restored to the missing glyph and ordinary character mappings were retained.",
       details: Object.freeze({ platform, encoding })
     }));
+    // Embedded subsets occasionally repeat or reorder segments. Like FreeType
+    // and pdf.js, each code uses the first segment containing it; the resolved
+    // disjoint runs keep lookups logarithmic.
+    const resolvedRuns = overlapping ? resolveFormat4SegmentRuns(view, startCodes, endCodes, segCount) : null;
+    if (overlapping) diagnostics.push(Object.freeze({
+      code: "font.sfnt-cmap-segments-normalized", severity: "warning",
+      message: "An embedded sfnt format 4 cmap had overlapping or unsorted segments; each character was mapped through the first segment containing it.",
+      details: Object.freeze({ platform, encoding, segmentCount: segCount })
+    }));
     const glyphAt = (code: number, index: number): number => {
       if (normalizedSentinel && code === 0xffff) return 0;
       const start = view.getUint16(startCodes + index * 2, false);
@@ -4758,6 +4769,18 @@ function createCmapLookup(
       lookup(code) {
         if (code > 0xffff) return 0;
         if (normalizedSentinel && code === 0xffff) return 0;
+        if (resolvedRuns !== null) {
+          let low = 0;
+          let high = resolvedRuns.length / 3 - 1;
+          while (low <= high) {
+            const mid = (low + high) >>> 1;
+            const run = mid * 3;
+            if (code < resolvedRuns[run]) high = mid - 1;
+            else if (code > resolvedRuns[run + 1]) low = mid + 1;
+            else return glyphAt(code, resolvedRuns[run + 2]);
+          }
+          return 0;
+        }
         let low = 0;
         let high = segCount - 1;
         while (low <= high) {
@@ -4772,6 +4795,15 @@ function createCmapLookup(
         return glyphAt(code, low);
       },
       forEachRange(visitor) {
+        if (resolvedRuns !== null) {
+          for (let run = 0; run < resolvedRuns.length; run += 3) {
+            const index = resolvedRuns[run + 2];
+            for (let code = resolvedRuns[run]; code <= resolvedRuns[run + 1]; code += 1) {
+              visitor(code, code, glyphAt(code, index), false);
+            }
+          }
+          return;
+        }
         for (let index = 0; index < segCount; index += 1) {
           const start = view.getUint16(startCodes + index * 2, false);
           const end = view.getUint16(endCodes + index * 2, false);
@@ -4910,6 +4942,54 @@ function createCmapLookup(
     };
   }
   throw unsupportedFont(`The sfnt cmap format ${format} is unsupported.`);
+}
+
+/**
+ * Resolve overlapping or unsorted format 4 segments into sorted, disjoint
+ * `[firstCode, lastCode, segmentIndex]` runs where every code belongs to the
+ * first segment that contains it. Assigned codes are skipped through a
+ * path-compressed successor table, so the work is bounded by the 16-bit code
+ * space plus the segment count.
+ */
+function resolveFormat4SegmentRuns(
+  view: DataView,
+  startCodes: number,
+  endCodes: number,
+  segCount: number
+): Uint32Array {
+  const owners = new Int32Array(0x10000).fill(-1);
+  const nextOpen = new Uint32Array(0x10001);
+  for (let code = 0; code <= 0x10000; code += 1) nextOpen[code] = code;
+  const findOpen = (code: number): number => {
+    let root = code;
+    while (nextOpen[root] !== root) root = nextOpen[root];
+    while (nextOpen[code] !== root) {
+      const next = nextOpen[code];
+      nextOpen[code] = root;
+      code = next;
+    }
+    return root;
+  };
+  for (let index = 0; index < segCount; index += 1) {
+    const end = view.getUint16(endCodes + index * 2, false);
+    for (let code = findOpen(view.getUint16(startCodes + index * 2, false)); code <= end; code = findOpen(code + 1)) {
+      owners[code] = index;
+      nextOpen[code] = code + 1;
+    }
+  }
+  const runs: number[] = [];
+  for (let code = 0; code <= 0xffff;) {
+    const owner = owners[code];
+    if (owner < 0) {
+      code += 1;
+      continue;
+    }
+    let last = code;
+    while (last < 0xffff && owners[last + 1] === owner) last += 1;
+    runs.push(code, last, owner);
+    code = last + 1;
+  }
+  return Uint32Array.from(runs);
 }
 
 interface VariationSelectorCmapRecord {
