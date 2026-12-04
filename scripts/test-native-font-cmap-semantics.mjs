@@ -180,6 +180,34 @@ async function testToUnicodeMetadataCompatibility() {
   dictionary.set("ToUnicode", stream(understated.replace("<42> <0043> endbfchar", "<42> endbfchar")));
   await assert.rejects(parseNativePdfFont(dictionary, identityResolver),
     hasPdfError("unsupported-font", /not terminated by endbfchar/i));
+
+  // CID collection metadata cannot affect a ToUnicode CMap. A DGN exporter
+  // writes `null` placeholders; other viewers ignore them, so must we.
+  const placeholderSystemInfo = `
+    /CIDInit /ProcSet findresource begin 12 dict begin begincmap
+    /CIDSystemInfo 3 dict dup begin
+    /Registry null def
+    /Ordering null def
+    /Supplement null def
+    end def
+    1 begincodespacerange <00> <04> endcodespacerange
+    2 beginbfchar <00> <0020> <01> <0035> endbfchar
+    endcmap CMapName currentdict /CMap defineresource pop end end
+  `;
+  assert.equal(parseToUnicodeCMap(encoder.encode(placeholderSystemInfo)).decode(Uint8Array.of(1)).unicode, "5");
+  const placeholderFont = simpleFont(name("WinAnsiEncoding"));
+  placeholderFont.set("ToUnicode", stream(placeholderSystemInfo, new Map([["CIDSystemInfo", new Map([
+    ["Registry", null], ["Ordering", null], ["Supplement", null]
+  ])]])));
+  const placeholderParsed = await parseNativePdfFont(placeholderFont, identityResolver);
+  assert.equal(placeholderParsed.decode(Uint8Array.of(0x01)).unicode, "5");
+  assert.equal(placeholderParsed.diagnostics.length, 0, "ignored ToUnicode metadata reduces no fidelity");
+  await assert.rejects(
+    parseNativePdfFont(compositeFont(stream(placeholderSystemInfo.replace(/2 beginbfchar.*endbfchar/,
+      "1 begincidchar <01> 633 endcidchar"))), identityResolver),
+    hasPdfError("unsupported-font", /no valid \/Registry string/),
+    "encoding CMaps still validate the CID collection they select"
+  );
 }
 
 async function testInheritedCompositeFont() {

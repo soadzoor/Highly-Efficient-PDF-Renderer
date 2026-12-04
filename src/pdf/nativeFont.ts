@@ -492,7 +492,7 @@ export function parseToUnicodeCMap(
       defaults.maxCodeSpaceRanges,
       "maxCodeSpaceRanges"
     )
-  });
+  }, null, undefined, undefined, false, true);
   return prepareToUnicodeCMap(parsed);
 }
 
@@ -1742,8 +1742,14 @@ async function resolveCMap(
       signal
     );
   }
-  let parsed = parseCMap(bytes, limits, inherited, tokens, inlineBase, label.includes("ToUnicode"));
-  const dictionarySystemInfo = await readOptionalCMapSystemInfo(value.dictionary, resolver, signal);
+  // ToUnicode CMaps map codes to text, never to CIDs, so their CID collection
+  // metadata has no effect. Producers write placeholder values there (e.g.
+  // `/Registry null`); like pdf.js, ignore it rather than reject the font.
+  const toUnicode = label.includes("ToUnicode");
+  let parsed = parseCMap(bytes, limits, inherited, tokens, inlineBase, toUnicode, toUnicode);
+  const dictionarySystemInfo = toUnicode
+    ? null
+    : await readOptionalCMapSystemInfo(value.dictionary, resolver, signal);
   if (dictionarySystemInfo !== null) {
     parsed = Object.freeze({
       ...parsed,
@@ -1917,7 +1923,8 @@ function parseCMap(
   externalBase: ParsedCMap | null = null,
   preparedTokens?: readonly CMapToken[],
   resolvedInlineBase?: ParsedCMap,
-  recoverUnicodeBlockCounts = false
+  recoverUnicodeBlockCounts = false,
+  ignoreSystemInfo = false
 ): ParsedCMap {
   const preliminaryBase = externalBase ?? resolvedInlineBase ?? null;
   const inheritedByteCount = preliminaryBase?.sourceByteCount ?? 0;
@@ -1948,7 +1955,7 @@ function parseCMap(
       details: { tokenCount, limit: limits.maxCMapTokens }
     });
   }
-  const localSystemInfo = parseCMapSystemInfo(tokens);
+  const localSystemInfo = ignoreSystemInfo ? null : parseCMapSystemInfo(tokens);
   const codeSpaces: NativeCodeSpaceRange[] = inherited ? [...inherited.codeSpaces] : [];
   const localUnicode = new Map<string, string>();
   let invalidUnicodeMappingCount = inherited?.invalidUnicodeMappingCount ?? 0;

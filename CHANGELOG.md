@@ -6,6 +6,14 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Open PDFs whose font `/ToUnicode` CMaps carry placeholder or malformed
+  `/CIDSystemInfo` metadata (for example `/Registry null`, as written by some
+  DGN exporters) instead of failing with "CMap /CIDSystemInfo has no valid
+  /Registry string". ToUnicode CMaps never select CIDs, so that metadata is now
+  ignored for them, as in pdf.js; encoding CMaps still validate it.
+
 ## [0.2.4] - 2026-12-03
 
 ### Fixed
