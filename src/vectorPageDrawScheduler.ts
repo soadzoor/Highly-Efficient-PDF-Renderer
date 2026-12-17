@@ -25,9 +25,8 @@ const MIN_RESOLVED_PAGE_PIXELS = 256;
 // calls, which only pays on a page carrying far more paints than a minified
 // view can resolve. Smaller scenes are already cheap to draw in source order.
 const MIN_CLAMPED_PAINTS = 1024;
-// Larger books can have thousands of pages but only a few paints per page.
-// Bound their nearest-page, overlap and interleave scans by work, not page count.
-const LARGE_PAGE_CHECK_BUDGET = 16 * 1024 * 1024;
+// Pages per page-tree leaf; deeper trees only add node visits for few pages.
+const PAGE_TREE_LEAF = 4;
 
 /** Interleave independent paint streams; overlapping streams retain source order. */
 export class VectorPageDrawScheduler {
@@ -35,7 +34,7 @@ export class VectorPageDrawScheduler {
   /** True while minification holds the coverage margin at its page-relative bound. */
   paintOrderApproximated = false;
   private readonly bounds: VectorDrawRunCuller;
-  private readonly pageForRun: Uint16Array;
+  private readonly pageForRun: Uint32Array;
   private readonly kindForRun: Uint8Array;
   private readonly colorForRun: Int32Array;
   private readonly components: Int32Array;
@@ -45,6 +44,10 @@ export class VectorPageDrawScheduler {
   private readonly tails: Int32Array;
   private readonly next: Int32Array;
   private readonly ordered: number[] = [];
+  /** Page groups holding paints of the span being interleaved. */
+  private readonly touchedGroups: number[] = [];
+  /** Per kind, the groups whose next paint has that kind. */
+  private readonly kindGroups: number[][] = kinds.map(() => []);
   private readonly compacted: number[] = [];
   private readonly colorGrouped: number[] = [];
   private readonly skipped = new Int32Array(PAINT_LOOKAHEAD);
@@ -71,14 +74,11 @@ export class VectorPageDrawScheduler {
    */
   static create(scene: VectorScene, strokes: StrokeRecords, sourceRuns: Uint32Array,
     segments: Uint32Array | null = null, independentPageRuns: Uint16Array | null = null): VectorPageDrawScheduler | null {
-    // Bound setup work for arbitrary public scenes, including invalid layouts
-    // and scenes that carry draw runs but no page rectangles.
+    // Reject invalid layouts and scenes that carry draw runs but no page
+    // rectangles. Page lookups use a page tree, so page count needs no bound.
     const pages = (scene.pageRects?.length ?? 0) / 4;
-    if (!scene.drawRuns || pages < 1 || pages > 0x10000 || !Number.isInteger(pages) ||
+    if (!scene.drawRuns || pages < 1 || !Number.isInteger(pages) ||
         !scene.pageRects.every(Number.isFinite)) return null;
-    // Keep the existing allowance for dense scenes with up to 512 pages. Above
-    // it, limit O(pages * runs + pages²) scans and keep page IDs within uint16.
-    if (pages > 512 && pages * (scene.drawRuns.length + pages) > LARGE_PAGE_CHECK_BUDGET) return null;
     if (segments && segments.length !== scene.drawRuns.length) return null;
     if (independentPageRuns && (independentPageRuns.length !== scene.drawRuns.length || independentPageRuns.some(page => page >= pages))) return null;
     return new VectorPageDrawScheduler(scene, strokes, sourceRuns, segments, independentPageRuns);
@@ -90,14 +90,15 @@ export class VectorPageDrawScheduler {
     this.segments = segments;
     this.independentPages = independentPageRuns !== null;
     this.bounds = new VectorDrawRunCuller(scene, { records: strokes, sourceRuns });
-    this.pageForRun = new Uint16Array(runs.length);
+    this.pageForRun = new Uint32Array(runs.length);
     this.kindForRun = new Uint8Array(runs.length);
     this.colorForRun = uniformPaintColors(scene, strokes, sourceRuns);
     this.components = new Int32Array(pages);
     this.pageBounds = new Float64Array(pages * 4);
     this.paintBounds = new Float64Array(runs.length * 4);
-    this.heads = new Int32Array(pages);
-    this.tails = new Int32Array(pages);
+    // Interleaving resets only the groups a span touched.
+    this.heads = new Int32Array(pages).fill(-1);
+    this.tails = new Int32Array(pages).fill(-1);
     this.next = new Int32Array(runs.length);
     this.previousPaints = new Uint32Array(runs.length);
     this.selectedPaints = new Uint8Array(runs.length);
@@ -113,21 +114,14 @@ export class VectorPageDrawScheduler {
     this.paddingLimit = longestPage > 0 && runs.length >= MIN_CLAMPED_PAINTS
       ? 4 * longestPage / MIN_RESOLVED_PAGE_PIXELS : Infinity;
     const box = [0, 0, 0, 0];
+    const pageTree = independentPageRuns ? null : new PageTree(scene.pageRects, identityPages(pages));
     runs.forEach((run, index) => {
       this.kindForRun[index] = kinds.indexOf(run.kind);
       if (independentPageRuns) { this.pageForRun[index] = independentPageRuns[index]; return; }
       this.bounds.getBounds(index, 0, box);
-      const x = (box[0] + box[2]) * 0.5, y = (box[1] + box[3]) * 0.5;
-      let nearest = 0, distance = Infinity;
-      for (let page = 0; page < pages; page++) {
-        const offset = page * 4, rect = scene.pageRects;
-        const dx = Math.max(rect[offset] - x, 0, x - rect[offset + 2]);
-        const dy = Math.max(rect[offset + 1] - y, 0, y - rect[offset + 3]);
-        if (dx * dx + dy * dy < distance) { nearest = page; distance = dx * dx + dy * dy; }
-      }
       // Page proximity is only a partitioning hint. Safety comes from the
       // actual paint bounds below, including content outside the page rect.
-      this.pageForRun[index] = nearest;
+      this.pageForRun[index] = pageTree!.nearest((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5);
     });
   }
 
@@ -197,16 +191,22 @@ export class VectorPageDrawScheduler {
       while (parents[index] !== index) { parents[index] = parents[parents[index]]; index = parents[index]; }
       return index;
     };
-    for (let page = 0; !this.independentPages && page < pages; page++) {
-      const a = page * 4, bounds = this.pageBounds;
-      if (bounds[a] > bounds[a + 2] || bounds[a + 1] > bounds[a + 3]) continue;
-      for (let other = 0; other < page; other++) {
-        const b = other * 4;
-        if (bounds[b] > bounds[b + 2] || bounds[b + 1] > bounds[b + 3] ||
-            bounds[a + 2] < bounds[b] || bounds[b + 2] < bounds[a] ||
-            bounds[a + 3] < bounds[b + 1] || bounds[b + 3] < bounds[a + 1]) continue;
-        const first = root(page), second = root(other);
-        parents[Math.max(first, second)] = Math.min(first, second);
+    if (!this.independentPages) {
+      // Pages whose padded paint extents meet, edges included, share a group.
+      // Each root is the lowest page of its group, whatever the union order.
+      const bounds = this.pageBounds, painted: number[] = [];
+      for (let page = 0; page < pages; page++) {
+        const a = page * 4;
+        if (bounds[a] <= bounds[a + 2] && bounds[a + 1] <= bounds[a + 3]) painted.push(page);
+      }
+      const tree = new PageTree(bounds, painted);
+      for (const page of painted) {
+        const a = page * 4;
+        tree.forEachOverlap(bounds[a], bounds[a + 1], bounds[a + 2], bounds[a + 3], other => {
+          if (other >= page) return;
+          const first = root(page), second = root(other);
+          parents[Math.max(first, second)] = Math.min(first, second);
+        });
       }
     }
     const groups = new Set<number>();
@@ -283,29 +283,40 @@ export class VectorPageDrawScheduler {
     this.appendCompacted(this.independentGroups <= 1 ? runs : this.interleave(runs));
   }
 
+  /**
+   * Each round takes the kind that the most groups' next paints share, the
+   * lowest kind on a tie, and drains those groups in group order up to their
+   * next paint of another kind. Groups wait in a list per kind of their next
+   * paint, so a round visits only the groups it drains, and a span resets only
+   * the groups it touched: the work follows the span, not the page count.
+   */
   private interleave(runs: readonly number[]): readonly number[] {
-    this.heads.fill(-1); this.tails.fill(-1); this.ordered.length = 0;
+    const touched = this.touchedGroups, waiting = this.kindGroups;
+    this.ordered.length = touched.length = 0;
     for (const run of runs) {
       const group = this.components[this.pageForRun[run]];
-      if (this.tails[group] < 0) this.heads[group] = run;
+      if (this.tails[group] < 0) { this.heads[group] = run; touched.push(group); }
       else this.next[this.tails[group]] = run;
       this.tails[group] = run;
       this.next[run] = -1;
     }
-    const votes = new Uint32Array(kinds.length);
+    for (const group of touched) waiting[this.kindForRun[this.heads[group]]].push(group);
     while (this.ordered.length < runs.length) {
-      votes.fill(0);
-      for (const head of this.heads) if (head >= 0) votes[this.kindForRun[head]]++;
       let kind = 0;
-      for (let index = 1; index < votes.length; index++) if (votes[index] > votes[kind]) kind = index;
-      for (let group = 0; group < this.heads.length; group++) {
+      for (let index = 1; index < waiting.length; index++) if (waiting[index].length > waiting[kind].length) kind = index;
+      // Drained groups move to another kind's list, never back onto this one.
+      const draining = waiting[kind].sort((a, b) => a - b);
+      for (const group of draining) {
         let head = this.heads[group];
         while (head >= 0 && this.kindForRun[head] === kind) {
           this.ordered.push(head); head = this.next[head];
         }
         this.heads[group] = head;
+        if (head >= 0) waiting[this.kindForRun[head]].push(group);
       }
+      draining.length = 0;
     }
+    for (const group of touched) this.heads[group] = this.tails[group] = -1;
     return this.ordered;
   }
 
@@ -385,6 +396,130 @@ export class VectorPageDrawScheduler {
       bounds[a + 2] < bounds[b] || bounds[b + 2] < bounds[a] ||
       bounds[a + 3] < bounds[b + 1] || bounds[b + 3] < bounds[a + 1]);
   }
+}
+
+/**
+ * A bounding volume hierarchy over page rectangles (four values per page).
+ * Nearest-page and overlap queries descend only into nodes that can still
+ * matter, so a book with thousands of pages costs about log(pages) per query
+ * in a grid, a column or any other layout, instead of a scan over every page.
+ */
+class PageTree {
+  private readonly rects: ArrayLike<number>;
+  private readonly order: Uint32Array;
+  /** Four bounds per node, the union of every page below it. */
+  private readonly boxes: number[] = [];
+  /** Leaf pages are `order[starts[node]..ends[node])`. */
+  private readonly starts: number[] = [];
+  private readonly ends: number[] = [];
+  /** Child nodes, or -1 for a leaf. */
+  private readonly lefts: number[] = [];
+  private readonly rights: number[] = [];
+  private readonly stack: number[] = [];
+
+  /** `pages` lists the rectangles to index; any others are ignored. */
+  constructor(rects: ArrayLike<number>, pages: ArrayLike<number>) {
+    this.rects = rects;
+    this.order = Uint32Array.from(pages);
+    const centers = new Float64Array(rects.length / 2);
+    for (let index = 0; index < this.order.length; index++) {
+      const page = this.order[index], offset = page * 4;
+      const x = (rects[offset] + rects[offset + 2]) * 0.5, y = (rects[offset + 1] + rects[offset + 3]) * 0.5;
+      // Infinite extents only steer the split, never the query results.
+      centers[page * 2] = Number.isFinite(x) ? x : 0;
+      centers[page * 2 + 1] = Number.isFinite(y) ? y : 0;
+    }
+    if (this.order.length) this.build(0, this.order.length, centers);
+  }
+
+  /**
+   * The page a linear scan would pick: least squared distance from the point
+   * to its rectangle, the lowest page on a tie, and page 0 when no distance
+   * is finite. Node distances never exceed those of the pages below them, so
+   * pruning a node that is strictly farther than the best page loses nothing.
+   */
+  nearest(x: number, y: number): number {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !this.order.length) return 0;
+    let best = Infinity, found = 0;
+    const stack = this.stack;
+    stack.length = 0;
+    stack.push(0);
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (squaredDistance(this.boxes, node * 4, x, y) > best) continue;
+      const left = this.lefts[node];
+      if (left < 0) {
+        for (let index = this.starts[node]; index < this.ends[node]; index++) {
+          const page = this.order[index], distance = squaredDistance(this.rects, page * 4, x, y);
+          if (distance < best || distance === best && page < found) { best = distance; found = page; }
+        }
+        continue;
+      }
+      // The nearer child goes on top, so the farther one is usually pruned.
+      const right = this.rights[node];
+      if (squaredDistance(this.boxes, left * 4, x, y) <= squaredDistance(this.boxes, right * 4, x, y)) stack.push(right, left);
+      else stack.push(left, right);
+    }
+    return found;
+  }
+
+  /** Visits every indexed page whose rectangle meets the box, edges included. */
+  forEachOverlap(minX: number, minY: number, maxX: number, maxY: number, visit: (page: number) => void): void {
+    if (!this.order.length) return;
+    const stack = this.stack;
+    stack.length = 0;
+    stack.push(0);
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (!meets(this.boxes, node * 4, minX, minY, maxX, maxY)) continue;
+      const left = this.lefts[node];
+      if (left >= 0) { stack.push(this.rights[node], left); continue; }
+      for (let index = this.starts[node]; index < this.ends[node]; index++) {
+        const page = this.order[index];
+        if (meets(this.rects, page * 4, minX, minY, maxX, maxY)) visit(page);
+      }
+    }
+  }
+
+  /** Splits at the median center along the wider spread of centers. */
+  private build(start: number, end: number, centers: Float64Array): number {
+    const node = this.starts.length;
+    this.starts.push(start); this.ends.push(end); this.lefts.push(-1); this.rights.push(-1);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let lowX = Infinity, lowY = Infinity, highX = -Infinity, highY = -Infinity;
+    for (let index = start; index < end; index++) {
+      const page = this.order[index], offset = page * 4, rects = this.rects;
+      minX = Math.min(minX, rects[offset]); minY = Math.min(minY, rects[offset + 1]);
+      maxX = Math.max(maxX, rects[offset + 2]); maxY = Math.max(maxY, rects[offset + 3]);
+      const x = centers[page * 2], y = centers[page * 2 + 1];
+      lowX = Math.min(lowX, x); lowY = Math.min(lowY, y); highX = Math.max(highX, x); highY = Math.max(highY, y);
+    }
+    this.boxes.push(minX, minY, maxX, maxY);
+    if (end - start <= PAGE_TREE_LEAF) return node;
+    const axis = highX - lowX >= highY - lowY ? 0 : 1;
+    this.order.subarray(start, end).sort((a, b) => centers[a * 2 + axis] - centers[b * 2 + axis]);
+    const middle = (start + end) >>> 1;
+    this.lefts[node] = this.build(start, middle, centers);
+    this.rights[node] = this.build(middle, end, centers);
+    return node;
+  }
+}
+
+function identityPages(count: number): Uint32Array {
+  const pages = new Uint32Array(count);
+  for (let page = 0; page < count; page++) pages[page] = page;
+  return pages;
+}
+
+/** Squared distance from a point to a rectangle, zero inside it. */
+function squaredDistance(rects: ArrayLike<number>, offset: number, x: number, y: number): number {
+  const dx = Math.max(rects[offset] - x, 0, x - rects[offset + 2]);
+  const dy = Math.max(rects[offset + 1] - y, 0, y - rects[offset + 3]);
+  return dx * dx + dy * dy;
+}
+
+function meets(rects: ArrayLike<number>, offset: number, minX: number, minY: number, maxX: number, maxY: number): boolean {
+  return !(rects[offset + 2] < minX || maxX < rects[offset] || rects[offset + 3] < minY || maxY < rects[offset + 1]);
 }
 
 /** Exact uploaded RGB only; blending modes and images retain overlap order. */

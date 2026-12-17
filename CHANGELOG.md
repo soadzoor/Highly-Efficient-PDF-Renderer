@@ -20,6 +20,17 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   categories are ignored: their layers keep the configured default state, and
   an `optional-content.usage-category-ignored` warning names each one. A
   `/View` category in the same application still applies.
+- Draw long documents with a few transparency groups or blend modes far more
+  cheaply when many pages are visible. In the 1023-page ISO 32000-2 sponsored
+  edition, six groups and twelve blend-mode paints turned off text LOD for the
+  whole document, so the overview drew all 2.1 million glyphs exactly. The
+  paint scheduler also gave up on documents with that many pages and paints,
+  which left about 11,800 draws per frame. Native WebGL and WebGPU now apply
+  text LOD in documents with transparency groups. Soft-mask contents and
+  single knockout objects still draw exact glyphs. The page scheduler now
+  handles any page count, in every renderer. At the fit-all view this
+  document now draws about 74,000 text instances in about 540 batches. Three.js
+  still draws every glyph exactly in documents with transparency groups.
 
 ## [0.2.6] - 2026-12-17
 

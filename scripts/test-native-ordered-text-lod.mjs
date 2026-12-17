@@ -15,6 +15,8 @@ try {
   const { createOrthographicLocalToClip } = await import("../src/planarProjection.ts");
   const { WebGlPdfRenderer } = await import("../src/webGlPdfRenderer.ts");
   const { WebGpuPdfRenderer } = await import("../src/webGpuPdfRenderer.ts");
+  const { compositeScenePaintGraph } = await import("../src/scenePaintCompositor.ts");
+  const { buildCanonicalRunLookup } = await import("../src/scenePaintSpanDraws.ts");
   const count = 60_000;
   const rectangle = (x0, y0, x1, y1) => ({ parent: -1, fillRule: 0,
     edges: Float32Array.of(x0,y0,x1,y0, x1,y0,x1,y1, x1,y1,x0,y1, x0,y1,x0,y0) });
@@ -204,12 +206,67 @@ try {
     runtime.setResourceFallback("resource-capacity"); instance.textLodGpuActive = false; render();
     assert.equal(plan.instanceCount, count + 1, `${backend}: resource fallback retains exact drawing`);
   }
+
+  // One translucent group anywhere sends the whole document through the
+  // compositor. Its spans must still draw the selected coarse glyphs, inside
+  // the group and outside it, rather than every exact glyph of the book.
+  const drawNode = runIndex => ({ kind: "draw", runIndex });
+  const grouped = { ...scene, paintGraph: { roots: [drawNode(0), drawNode(1),
+    { kind: "group", alpha: 0.5, isolated: false, knockout: false, blendMode: "Normal", children: [drawNode(2)] }] } };
+  let groupedReference;
+  for (const [backend, Renderer] of [["WebGL", WebGlPdfRenderer], ["WebGPU", WebGpuPdfRenderer]]) {
+    const runtime = new TextLodRuntime(build), selection = new OrderedTextLodSelection(grouped, build.data);
+    const plan = new VectorOrderedBatches(grouped, null), calls = [];
+    const groupedCuller = new VectorDrawRunCuller(grouped);
+    groupedCuller.includeTextLod(build.data);
+    let pipeline, spans = 0;
+    const pass = { setPipeline(value) { pipeline = value; }, setBindGroup() {},
+      draw(_vertices, drawCount, _firstVertex, first) { calls.push([pipeline, first, drawCount]); } };
+    const compositor = { firstUnit: 100, paintPlanReused: true, paintPlanOperations: 0,
+      render(compositedScene, ...args) {
+        const drawSpan = args.find(arg => typeof arg === "function"), visible = args[args.indexOf(drawSpan) + 1];
+        const surface = compositeScenePaintGraph(compositedScene, { acquire: () => ({}), release() {}, clear() {}, copy() {}, pass() {},
+          draw(runs, _destination, shapeOnly) {
+            spans++;
+            if (drawSpan.length === 3) drawSpan(runs, pass, shapeOnly); else drawSpan(runs, shapeOnly);
+          } }, {}, visible, null);
+        assert(surface);
+      } };
+    const instance = Object.assign(Object.create(Renderer.prototype), {
+      scene: grouped, textInstanceCount: count, textLodRuntime: runtime, orderedTextLod: selection,
+      textLodGpuActive: true, textLodMode: "auto", orderedBatches: plan, orderedRunCuller: groupedCuller,
+      runLookup: buildCanonicalRunLookup(grouped), paintCompositor: compositor,
+      canvas: { width: 1000,height: 600 }, cameraCenterX: 250,cameraCenterY: 120,zoom: .02,
+      rasterRenderingEnabled: false, strokeRenderingEnabled: false, textRenderingEnabled: true, fillRenderingEnabled: true,
+      optionalContentVisibility: createDefaultOptionalContentSnapshot(grouped), orderedCullingBounds: null,
+      textInstanceIdBuffer: {}, orderedInstanceBuffer: {}, vectorClipBindGroups: [{}], frameDrawCalls: 0,
+      fillPipeline: "fill",textPipeline: "text",fillBindGroup: {},textBindGroup: {},vectorOverrideColor: [0,0,0],vectorOverrideOpacity: 0,
+      gl: { bindBuffer() {}, bufferData() {} }, gpuDevice: { queue: { writeBuffer() {} } },
+      drawPageBackgroundContentIntoPass() {},
+      drawFilledPaths(_w,_h,_x,_y,_z,first,drawCount) { calls.push(["fill",first,drawCount]); },
+      drawTextInstances(_w,_h,_x,_y,_z,_projection,range) { calls.push(["text",range.start,range.count]); }
+    });
+    if (backend === "WebGL") instance.drawSourceOrderedFrame(1000,600,250,120,.02,null);
+    else {
+      instance.updateCameraUniforms(1000,600,250,120,.02);
+      instance.drawSourceOrderedContentIntoPass(pass);
+    }
+    assert.equal(spans, 2, `${backend}: the group splits the page into two compositor spans`);
+    assert(plan.instanceCount < count / 10, `${backend}: compositor frames select coarse text`);
+    assert.deepEqual(calls.map(c => c[0]), ["text","fill","text"], `${backend}: spans keep paint order`);
+    assert.equal(calls.reduce((sum, c) => sum + c[2], 0), plan.instanceCount, `${backend}: every selected instance is drawn once`);
+    const ids = Array.from(plan.uintInstances.subarray(0, plan.instanceCount * 2));
+    assert(ids.some((id, index) => index % 2 === 0 && id >= build.data.exactInstanceCount), `${backend}: coarse IDs reach the spans`);
+    if (groupedReference) assert.deepEqual(ids, groupedReference, "both backends submit the same compositor instances");
+    else groupedReference = ids;
+  }
   assert.deepEqual(scene, canonical, "rendering preserves canonical geometry, clips, layers and paint order");
   for (const file of ["webGlPdfRenderer.ts","webGpuPdfRenderer.ts"]) {
     const source = await readFile(new URL(`../src/${file}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /textLodBuildResult = scene.drawRuns \? null/, "ordered metadata alone must not disable LOD");
-    assert.match(source, /textLodBuildResult = (?:this.thumbnailMode \|\| )?this.scenePaintVisibility.requiresCompositing(?: \|\| getEditorSceneTranslationHint\(scene\))? \? null/,
-      "compositor effects conservatively retain exact text");
+    assert.doesNotMatch(source, /textLodBuildResult = [^\n]*requiresCompositing/, "transparency groups must not disable LOD");
+    assert.match(source, /textLodBuildResult = (?:this.thumbnailMode \|\| )?getEditorSceneTranslationHint\(scene\) \? null/,
+      "only thumbnails and editor translation previews keep exact text");
     assert.match(source, /scene.drawRuns && textLodUploadData \? new OrderedTextLodSelection/,
       "ordered LOD is activated only after a successful combined texture upload");
   }

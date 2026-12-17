@@ -278,7 +278,10 @@ differ. Spatially independent
 pages also share draws: their paint streams are interleaved by type while keeping
 the order of overlapping paints. Actual content bounds determine those
 groups, including all stroke LOD levels, vector clips, and screen-space AA;
-page rectangles alone do not establish independence. A bounded look-ahead pass
+page rectangles alone do not establish independence. Nearest-page assignment
+and page-overlap grouping query a page bounding-volume tree, and interleaving
+visits only the page groups a compositor span touches, so books with thousands
+of pages schedule without a page-count limit. A bounded look-ahead pass
 also combines paints within a page when they can move across every intervening
 paint without overlap. Unknown bounds remain ordering barriers. The search has
 both a short window and a comparison budget to bound CPU work during rebuilds.
@@ -324,7 +327,10 @@ paint scheduling includes both exact glyph bounds and all coarse replacement
 bounds, so Auto retains safe batching across disjoint or equal-color paints.
 Adding coarse bounds invalidates cached dependencies even at an unchanged zoom;
 subsequent exact/coarse selection changes reuse those conservative dependencies.
-Text with Multiply blending and scenes requiring effect composition stay exact.
+Text with Multiply blending stays exact. In native renderers, scenes requiring
+effect composition use text LOD too: compositor spans draw the plan's selected
+IDs, while soft-mask contents and single knockout objects draw exact glyphs.
+Three.js still keeps every glyph exact in such scenes.
 Readable text and primitive color overrides also retain exact glyphs. This keeps direct rendering practical for
 large books without changing HEP data. Three batches consume selected exact or
 coarse IDs directly, without scanning the full glyph store. Its shared paint plan

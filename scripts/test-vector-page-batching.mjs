@@ -61,16 +61,92 @@ try {
     bookPlan.update(book.drawRuns, null);
     assert.deepEqual(paints(bookPlan), bookOriginal, "large books restore source order for unknown projections");
   }
-  const overBudget = createEmptyVectorScene();
-  overBudget.pageRects = new Float32Array(513 * 4);
-  overBudget.drawRuns = Array.from({ length: 32768 }, () => ({ kind: "fill", first: 0, count: 0 }));
-  assert.equal(new VectorOrderedBatches(overBudget, null).scheduler, null, "large-page setup retains a bounded-work fallback");
-  overBudget.pageRects = new Float32Array(512 * 4);
-  assert(new VectorOrderedBatches(overBudget, null).scheduler, "existing dense scenes within 512 pages retain scheduling");
-  const excessivePages = createEmptyVectorScene();
-  excessivePages.pageRects = new Float32Array(65537 * 4);
-  excessivePages.drawRuns = [];
-  assert.equal(new VectorOrderedBatches(excessivePages, null).scheduler, null, "page IDs never overflow uint16 storage");
+  // A 1024-page reference in a page grid, with 16 interleaved paints per page:
+  // past the former pages * (paints + pages) work budget, which drew such books
+  // in source order with one draw per alternation. One page's paints sit in a
+  // translucent group, so the plan schedules each compositor span on its own.
+  for (const grouped of [false, true]) {
+    const book = textBook(32, 32, 8);
+    if (grouped) {
+      const draw = index => ({ kind: "draw", runIndex: index });
+      const inGroup = book.drawRuns.map((_, index) => Math.floor(index / 16) === 500);
+      book.paintGraph = { roots: [
+        ...book.drawRuns.flatMap((_, index) => index < 500 * 16 ? [draw(index)] : []),
+        { kind: "group", alpha: 0.5, isolated: false, knockout: false, blendMode: "Normal",
+          children: book.drawRuns.flatMap((_, index) => inGroup[index] ? [draw(index)] : []) },
+        ...book.drawRuns.flatMap((_, index) => index >= 501 * 16 ? [draw(index)] : [])] };
+    }
+    const bookPlan = new VectorOrderedBatches(book, null);
+    assert(bookPlan.scheduler, "large books keep a page scheduler");
+    assert.equal(bookPlan.segments !== null, grouped);
+    bookPlan.update(book.drawRuns);
+    const bookOriginal = paints(bookPlan);
+    assert.equal(bookPlan.batches.length, book.drawRuns.length, "source order alternates every paint");
+    bookPlan.update(book.drawRuns, 57.77);
+    // Each page's paints overlap in a chain, so only pages can share draws:
+    // one draw per page paint position in each of the one or three spans.
+    assert.equal(bookPlan.batches.length, grouped ? 48 : 16, "pages batch across the whole book within each span");
+    assert.deepEqual(paints(bookPlan).slice().sort(), bookOriginal.slice().sort());
+    const positions = new Map(paints(bookPlan).map((paint, index) => [paint, index]));
+    for (let run = 1; run < bookOriginal.length; run++) {
+      if (run % 16) assert(positions.get(bookOriginal[run - 1]) < positions.get(bookOriginal[run]), "each page keeps its paint order");
+    }
+    bookPlan.update(book.drawRuns, null);
+    assert.deepEqual(paints(bookPlan), bookOriginal, "unknown projections restore source order");
+  }
+  // The page tree assigns the page a scan over every page would: nearest by
+  // squared rectangle distance, lowest page on a tie, page 0 without a finite
+  // distance. Overlapping, touching, nested and degenerate pages included.
+  {
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const scattered = createEmptyVectorScene();
+    const rects = [];
+    for (let page = 0; page < 700; page++) {
+      const x = Math.floor(random() * 40) * 25, y = Math.floor(random() * 40) * 25;
+      const w = page % 50 === 0 ? 0 : Math.floor(random() * 4 + 1) * 25, h = Math.floor(random() * 4 + 1) * 25;
+      rects.push(x, y, x + w, y + h);
+    }
+    rects.push(...rects.slice(40, 44), 300, 300, 700, 700, 2000, -900, 2600, -300);
+    scattered.pageRects = Float32Array.from(rects);
+    const points = [];
+    for (let index = 0; index < 4000; index++) points.push([random() * 3200 - 400, random() * 3200 - 1400]);
+    points.push([0, 0], [25, 25], [1e30, 5], [-1e30, -1e30]);
+    scattered.fillPathCount = points.length;
+    scattered.fillPathMetaA = new Float32Array(points.length * 4);
+    scattered.fillPathMetaB = new Float32Array(points.length * 4);
+    scattered.drawRuns = points.map(([x, y], index) => {
+      scattered.fillPathMetaA.set([0, 0, x, y], index * 4);
+      scattered.fillPathMetaB.set([x, y, 0, 1], index * 4);
+      return { kind: "fill", first: index, count: 1 };
+    });
+    const scheduler = new VectorOrderedBatches(scattered, null).scheduler;
+    const pages = scattered.pageRects.length / 4;
+    const culler = new VectorDrawRunCuller(scattered), box = [];
+    for (let run = 0; run < points.length; run++) {
+      culler.getBounds(run, 0, box);
+      const x = (box[0] + box[2]) * 0.5, y = (box[1] + box[3]) * 0.5;
+      let nearest = 0, distance = Infinity;
+      for (let page = 0; page < pages; page++) {
+        const r = scattered.pageRects, offset = page * 4;
+        const dx = Math.max(r[offset] - x, 0, x - r[offset + 2]), dy = Math.max(r[offset + 1] - y, 0, y - r[offset + 3]);
+        if (dx * dx + dy * dy < distance) { nearest = page; distance = dx * dx + dy * dy; }
+      }
+      assert.equal(scheduler.pageForRun[run], nearest, `run ${run} keeps its nearest page`);
+    }
+  }
+  // Page IDs need not fit 16 bits.
+  const manyPages = createEmptyVectorScene();
+  manyPages.pageRects = new Float32Array(65537 * 4);
+  for (let page = 0; page < 65537; page++) manyPages.pageRects.set([page * 20, 0, page * 20 + 10, 10], page * 4);
+  manyPages.fillPathCount = 2;
+  manyPages.fillPathMetaA = Float32Array.of(0, 0, 1, 1, 0, 0, 65536 * 20 + 1, 1);
+  manyPages.fillPathMetaB = Float32Array.of(2, 2, 0, 1, 65536 * 20 + 2, 2, 0, 1);
+  manyPages.drawRuns = [{ kind: "fill", first: 0, count: 1 }, { kind: "fill", first: 1, count: 1 }];
+  const manyPagesPlan = new VectorOrderedBatches(manyPages, null);
+  assert.deepEqual(Array.from(manyPagesPlan.scheduler.pageForRun), [0, 65536], "page IDs past 65535 do not wrap");
+  manyPagesPlan.update(manyPages.drawRuns, 1);
+  assert.equal(manyPagesPlan.batches.length, 1);
 
   const single = makePages([0]);
   single.fillPathMetaA[2] = 100; single.fillPathMetaB[0] = 110;
@@ -556,6 +632,35 @@ try {
   }
   console.log("Independent-page batching, overlap order, vector clips, and LOD bounds passed");
 
+  /**
+   * Pages in a grid with gaps, as composed documents lay them out. Each page
+   * holds `lines` fill stripes, each under a text quad that also reaches the
+   * next stripe, so a page's own paints can never reorder.
+   */
+  function textBook(columns, rows, lines) {
+    const scene = createEmptyVectorScene();
+    const pages = columns * rows, count = pages * lines;
+    scene.pageRects = new Float32Array(pages * 4);
+    scene.fillPathCount = scene.textInstanceCount = count;
+    scene.textGlyphCount = 1;
+    scene.textGlyphMetaA = Float32Array.of(0, 0, 0, 0);
+    scene.textGlyphMetaB = Float32Array.of(1, 1, 0, 0);
+    for (const key of ["fillPathMetaA", "fillPathMetaB", "textInstanceA", "textInstanceB"]) scene[key] = new Float32Array(count * 4);
+    scene.drawRuns = [];
+    for (let page = 0; page < pages; page++) {
+      const x = (page % columns) * 662.6, y = -Math.floor(page / columns) * 909.35;
+      scene.pageRects.set([x, y - 842, x + 595, y], page * 4);
+      for (let line = 0; line < lines; line++) {
+        const id = page * lines + line, top = y - 50 - line * 90;
+        scene.fillPathMetaA.set([0, 0, x + 50, top - 80], id * 4);
+        scene.fillPathMetaB.set([x + 545, top, 0, 1], id * 4);
+        scene.textInstanceA.set([495, 0, 0, 100], id * 4);
+        scene.textInstanceB.set([x + 50, top - 170, 0, 0], id * 4);
+        scene.drawRuns.push({ kind: "fill", first: id, count: 1 }, { kind: "text", first: id, count: 1 });
+      }
+    }
+    return scene;
+  }
   function makePages(xs) {
     const scene = createEmptyVectorScene();
     scene.pageRects = Float32Array.from(xs.flatMap(x => [x, 0, x + 10, 10]));

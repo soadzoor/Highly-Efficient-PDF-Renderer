@@ -2742,7 +2742,10 @@ export class WebGpuPdfRenderer {
     const maxTextureSize = this.maxTextureSize();
 
     const lodStarted = performance.now();
-    const textLodBuildResult = this.scenePaintVisibility.requiresCompositing || getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
+    // Compositor spans draw the plan's selected exact/coarse IDs, and canonical
+    // fallbacks (soft-mask contents, knockout objects) the exact prefix, so
+    // transparency groups no longer force exact glyphs on every other page.
+    const textLodBuildResult = getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
       ? getOrBuildTextLod(scene)
       : getCachedTextLod(scene);
     this.recordPerformanceTransition("pageSwap.textLod", performance.now() - lodStarted);
