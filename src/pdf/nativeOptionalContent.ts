@@ -15,6 +15,7 @@ import type { OptionalContentCondition, OptionalContentOrderNode, SceneOptionalC
 
 export const NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES = Object.freeze({
   HiddenDefault: "optional-content.hidden",
+  IgnoredUsageCategory: "optional-content.usage-category-ignored",
   MissingCatalog: "optional-content.missing-catalog",
   MissingCatalogGroup: "optional-content.missing-catalog-group",
   MissingCatalogGroups: "optional-content.missing-catalog-groups",
@@ -184,6 +185,7 @@ export class NativeOptionalContentRegistry {
   private missingCatalog: "properties" | "groups" | null = null;
   private diagnosedMissingCatalog = false;
   private readonly diagnosedUnresolvedMetadataProperties = new Set<string>();
+  private readonly diagnosedIgnoredUsageCategories = new Set<string>();
   private nextDirectIdentity = 0;
   private initialization: Promise<this> | null = null;
   private operationTail: Promise<void> = Promise.resolve();
@@ -812,13 +814,13 @@ export class NativeOptionalContentRegistry {
         `/D /AS[${applicationIndex}] /Category`,
         signal
       );
-      if (categories.length === 0) continue;
-      const unsupportedCategory = categories.find((category) => category !== "View");
-      if (unsupportedCategory !== undefined) {
-        throw unsupportedOptionalContent(
-          `Optional-content View usage category /${unsupportedCategory} requires external viewer context.`
-        );
+      // Zoom, User and Language recommendations depend on viewer context that
+      // the static default view does not have. Like pdfium, leave their groups
+      // in the configured state rather than refusing the document.
+      for (const category of categories) {
+        if (category !== "View") this.emitIgnoredUsageCategory(category, activeGroups.length);
       }
+      if (!categories.includes("View")) continue;
 
       for (const group of activeGroups) {
         signal?.throwIfAborted();
@@ -834,6 +836,19 @@ export class NativeOptionalContentRegistry {
     for (const [groupIndex, recommendation] of recommendations) {
       this.groupDrafts[groupIndex].configuredVisible = recommendation;
     }
+  }
+
+  private emitIgnoredUsageCategory(category: string, groupCount: number): void {
+    if (this.diagnosedIgnoredUsageCategories.has(category)) return;
+    this.diagnosedIgnoredUsageCategories.add(category);
+    const diagnostic: PdfDiagnostic = Object.freeze({
+      code: NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory,
+      severity: "warning",
+      message: `Optional-content View usage category /${category} depends on viewer context and was ignored; its layers keep their configured default state.`,
+      details: Object.freeze({ event: "View", category, groupCount })
+    });
+    this.diagnostics.push(diagnostic);
+    this.onDiagnostic?.(diagnostic);
   }
 
   private async readViewUsageRecommendation(

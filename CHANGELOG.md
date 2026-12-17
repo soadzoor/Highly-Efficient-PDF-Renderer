@@ -6,6 +6,21 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Open PDFs with embedded TrueType subsets whose format 4 `cmap` subtable
+  declares a length past the end of the `cmap` table, instead of failing with
+  "The sfnt format 4 cmap is malformed". Like FreeType, the length is now
+  bounded to the table, and a `font.sfnt-cmap-length-clamped` warning reports
+  it. Subtables whose arrays are actually cut off are still refused.
+- Open PDFs whose default optional-content configuration has a View usage
+  application with a `/Zoom`, `/User` or `/Language` category, such as the
+  ISO 32000-2 sponsored edition, instead of failing with "Optional-content View
+  usage category /Zoom requires external viewer context". As in pdfium, these
+  categories are ignored: their layers keep the configured default state, and
+  an `optional-content.usage-category-ignored` warning names each one. A
+  `/View` category in the same application still applies.
+
 ## [0.2.6] - 2026-12-17
 
 ### Fixed

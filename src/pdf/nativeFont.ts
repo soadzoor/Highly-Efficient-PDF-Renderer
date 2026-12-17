@@ -4672,11 +4672,22 @@ function createCmapLookup(
     };
   }
   if (format === 4) {
-    const length = boundedU16(view, offset + 2, parent);
+    const declaredLength = boundedU16(view, offset + 2, parent);
+    // Some embedded subsets declare a format 4 length past the cmap table end.
+    // Like FreeType's default validation, bound it to the table; the arrays
+    // below must still fit, so truncated subtables are still refused.
+    const tableRemaining = parent.offset + parent.length - offset;
+    const clampedLength = validation === "pdf-embedded" && declaredLength > tableRemaining;
+    const length = clampedLength ? tableRemaining : declaredLength;
     if (length < 16 || ((length & 1) !== 0 && validation !== "pdf-embedded") || !cmapRangeFits(parent, offset, length)) {
       throw unsupportedFont("The sfnt format 4 cmap is malformed.");
     }
-    if ((length & 1) !== 0) diagnostics.push(Object.freeze({
+    if (clampedLength) diagnostics.push(Object.freeze({
+      code: "font.sfnt-cmap-length-clamped", severity: "warning",
+      message: "An embedded sfnt format 4 cmap declared a length past the end of its cmap table; it was bounded to the table and its character mappings were retained.",
+      details: Object.freeze({ platform, encoding, declaredLength, length })
+    }));
+    if ((length & 1) !== 0 && !clampedLength) diagnostics.push(Object.freeze({
       code: "font.sfnt-cmap-padding-ignored", severity: "warning",
       message: "An embedded sfnt format 4 cmap declared an odd byte length; its bounded character mappings were retained.",
       details: Object.freeze({ platform, encoding, length })

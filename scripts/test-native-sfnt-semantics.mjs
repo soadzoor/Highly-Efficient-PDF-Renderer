@@ -715,6 +715,24 @@ function testCmapValidationAndLimits() {
   assert.equal(oddFont.mapCodePoint(0x41), 1);
   assert.equal(oddFont.diagnostics[0].code, "font.sfnt-cmap-padding-ignored");
 
+  // Real embedded TimesNewRoman subsets declared their format 4 length six
+  // bytes past the end of the cmap table.
+  const overlong4 = cmapFormat4([[0x41, 1]]);
+  new DataView(overlong4.buffer).setUint16(2, overlong4.length + 6, false);
+  repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: overlong4 }]));
+  const overlongBytes = buildSfnt(repaired4Tables);
+  expectPdf(() => NativeSfntFont.parse(overlongBytes), "unsupported-font", /format 4 cmap.*malformed/i);
+  const overlongFont = NativeSfntFont.parse(overlongBytes, 0, undefined, "pdf-embedded");
+  assert.equal(overlongFont.mapCodePoint(0x41), 1);
+  assert.equal(overlongFont.mapCodePoint(0x42), 0);
+  assert.equal(overlongFont.diagnostics.length, 1);
+  assert.equal(overlongFont.diagnostics[0].code, "font.sfnt-cmap-length-clamped");
+  assert.equal(overlongFont.diagnostics[0].details.length, overlong4.length);
+  // Bounding the length never accepts arrays that are cut off by the table end.
+  repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: overlong4.slice(0, -4) }]));
+  expectPdf(() => NativeSfntFont.parse(buildSfnt(repaired4Tables), 0, undefined, "pdf-embedded"),
+    "unsupported-font", /format 4 cmap arrays are truncated/i);
+
   const invalidSentinel4 = cmapFormat4([[0x41, 1]]);
   new DataView(invalidSentinel4.buffer).setUint16(30, 0xffff, false);
   repaired4Tables.set("cmap", buildCmap([{ platform: 3, encoding: 1, bytes: invalidSentinel4 }]));

@@ -388,13 +388,6 @@ const failureCases = [
   },
   {
     bytes: optionalContentPdf({
-      defaultConfiguration: "<< /AS [<< /Event /View /OCGs [11 0 R] /Category [/Zoom] >>] >>"
-    }),
-    code: "unsupported-content",
-    pattern: /category \/Zoom requires external viewer context/
-  },
-  {
-    bytes: optionalContentPdf({
       groups: [{
         number: 11,
         body: "<< /Type /OCG /Name (Bad View State) /Usage << /View << /ViewState /Maybe >> >> >>"
@@ -419,6 +412,34 @@ const failureCases = [
     pattern: /usage applications require a supported \/Category array/
   }
 ];
+
+// The ISO 32000-2 sponsored edition hides one layer by /D /OFF and adds a
+// /Zoom View application for it. Viewer-context categories are ignored, as in
+// pdfium; a /View category in the same application still applies.
+await withRegistry(optionalContentPdf({
+  groups: [
+    { number: 11, body: "<< /Type /OCG /Name ( ) /Usage << /Zoom << /min 3.0 /max 6.0 >> /Print << /PrintState /OFF >> >> >>" },
+    { number: 12, body: "<< /Type /OCG /Name (Zoomed) /Usage << /Zoom << /max 0.5 >> >> >>" },
+    { number: 13, body: "<< /Type /OCG /Name (Viewed) /Usage << /View << /ViewState /OFF >> /Language << /Lang (fr) >> >> >>" }
+  ],
+  defaultConfiguration: [
+    "<< /OFF [11 0 R] /AS [",
+    "<< /Event /Print /Category [/Print] /OCGs [11 0 R] >>",
+    "<< /Event /View /Category [/Zoom] /OCGs [11 0 R 12 0 R] >>",
+    "<< /Event /View /Category [/Language /View /Zoom] /OCGs [13 0 R] >>",
+    "] >>"
+  ].join(" ")
+}), {}, async ({ registry, emitted }) => {
+  assert.deepEqual(registry.listGroups().map(group => [group.name, group.defaultVisible]),
+    [[" ", false], ["Zoomed", true], ["Viewed", false]],
+    "ignored categories keep the configured state; View usage still applies");
+  const ignored = emitted.filter(diagnostic =>
+    diagnostic.code === NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory);
+  assert.deepEqual(ignored.map(diagnostic => [diagnostic.severity, diagnostic.details.category, diagnostic.details.groupCount]),
+    [["warning", "Zoom", 2], ["warning", "Language", 1]], "each ignored category is diagnosed once");
+  assert.equal(registry.getDiagnostics().filter(diagnostic =>
+    diagnostic.code === NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory).length, 2);
+});
 
 // A real merged PDF lists only the final-notes layer in /OCGs, while its
 // default View application still references an older, explicitly hidden OCG.
