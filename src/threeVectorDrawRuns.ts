@@ -11,6 +11,7 @@ import { getThreeVectorDrawPlan, type ThreeVectorDrawPlan } from "./threeVectorD
 import { VectorStrokeRedundancy } from "./vectorStrokeRedundancy";
 import type { VectorDrawRun, VectorScene } from "./pdfVectorExtractor";
 import type { VectorFillDrawSelection } from "./vectorFillDrawSelection";
+import type { TextLodBuildData } from "./textGreekLod";
 import { HEPR_THREE_LAYER_ORDER_RASTER, HEPR_THREE_LAYER_ORDER_TEXT } from "./threeLayerOrder";
 
 export function vectorDrawRunRenderOrder(index: number, count: number): number {
@@ -19,6 +20,7 @@ export function vectorDrawRunRenderOrder(index: number, count: number): number {
 }
 
 const drawRunsByParent = new WeakMap<THREE.Object3D, ThreeVectorDrawRuns>();
+const textLodOrigins = new WeakMap<TextLodBuildData, Uint32Array>();
 /** Shared, so a replacement layer on the same parent never repeats a revision. */
 let revisions = 0;
 
@@ -158,6 +160,8 @@ export class ThreeVectorDrawRuns {
   private rangesByKey: DrawRunRange[] = [];
   private textSelection: OrderedTextLodSelection | null = null;
   private textSelectionRevision = -1;
+  /** Canonical glyphs of selected coarse text IDs; see textLodCanonicalOrigins. */
+  private textOrigins: Uint32Array | undefined;
   /** See deferInstanceWrites. */
   private instanceWritesDeferred = false;
   /** Whether batch IDs lag the selection because their writes were deferred. */
@@ -241,6 +245,14 @@ export class ThreeVectorDrawRuns {
     this.textSelection = selection;
     this.textSelectionRevision = -1;
     this.sourceVersion = -1;
+    // Only the paint compositor reads canonical origins: it keeps coarse text
+    // in effect spans that cover only some of a batch's paints.
+    this.textOrigins = selection && this.visibility.requiresCompositing ? textLodCanonicalOrigins(selection.data) : undefined;
+    for (const entry of this.entries) entry.mesh.userData.heprCanonicalOrigins = this.canonicalOrigins;
+  }
+
+  private get canonicalOrigins(): Uint32Array | undefined {
+    return this.fillOrigins ?? this.origins ?? this.textOrigins;
   }
 
   beginUpdate(): void {
@@ -552,7 +564,7 @@ export class ThreeVectorDrawRuns {
     // drop the transparency groups that no longer contain anything.
     mesh.userData.heprDrawRunIndices = ranges.map(range => range.index);
     mesh.userData.heprDrawRanges = ranges.map(({ first, count }) => ({ first, count }));
-    mesh.userData.heprCanonicalOrigins = this.fillOrigins ?? this.origins;
+    mesh.userData.heprCanonicalOrigins = this.canonicalOrigins;
     mesh.userData.heprScheduled = this.plan.version > 0;
     mesh.userData.heprInstanceAttribute = this.attribute;
     mesh.frustumCulled = false;
@@ -747,6 +759,21 @@ export class ThreeVectorDrawRuns {
     this.visibilityApplied = false;
     this.revision = ++revisions;
   }
+}
+
+/**
+ * Canonical glyph IDs of combined text IDs: exact IDs map to themselves and a
+ * coarse run to the first glyph it replaces. Coarse runs never cross a PDF
+ * paint, so a span selects them with the paint that contains their glyphs.
+ */
+function textLodCanonicalOrigins(data: TextLodBuildData): Uint32Array {
+  let origins = textLodOrigins.get(data);
+  if (origins) return origins;
+  origins = new Uint32Array(data.combinedInstanceCount);
+  for (let id = 0; id < data.exactInstanceCount; id++) origins[id] = id;
+  for (const run of data.runs) if (run.coarseIndex >= 0) origins[data.exactInstanceCount + run.coarseIndex] = run.exactStart;
+  textLodOrigins.set(data, origins);
+  return origins;
 }
 
 function createInstanceAttribute(count: number): THREE.InstancedBufferAttribute {

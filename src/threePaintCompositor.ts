@@ -1221,7 +1221,10 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
     for (const root of roots) root.traverse(object => {
       if (!(object instanceof THREE.Mesh) || (!object.userData.heprDrawRun && !object.userData.heprPageBackground)) return;
       present.add(object);
-      if (this.proxies.has(object)) return;
+      const existing = this.proxies.get(object);
+      // Text batches gain coarse-ID origins when text LOD selects into them.
+      // A new array invalidates the cached subsets that compare it.
+      if (existing) { existing.origins = object.userData.heprCanonicalOrigins as Uint32Array | undefined; return; }
       const source = object as CompositorMesh;
       const entry: ProxyEntry = { source, meshes: [], run: object.userData.heprDrawRun as VectorDrawRun | undefined,
         runIndices: object.userData.heprDrawRunIndices as readonly number[] | undefined,

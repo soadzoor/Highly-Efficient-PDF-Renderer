@@ -89,12 +89,16 @@ try {
 
     const proxy = compositor.proxies.get(source);
     // A scheduled mesh's LOD origins are immutable, but replacing the mapping
-    // must still invalidate selected rows and their companion attributes.
+    // (as a text batch does when text LOD selects into it) must still reach
+    // the existing proxy and invalidate selected rows and companion attributes.
     const replacementOrigins = origins.slice(); replacementOrigins[5] = 3;
-    proxy.origins = replacementOrigins;
+    source.userData.heprCanonicalOrigins = replacementOrigins;
     assert.deepEqual(frame().map(draw => draw.ids), [[10, 5], [12]]);
+    assert.equal(proxy.origins, replacementOrigins, "collection refreshes an existing proxy's origins");
     assert.deepEqual(frame().map(draw => draw.clips), [[1, 2], [8]]);
-    proxy.origins = origins;
+    source.userData.heprCanonicalOrigins = origins;
+    frame();
+    assert.equal(proxy.origins, origins);
 
     const mutableRun = [{ kind: "stroke", first: 3, count: 1 }];
     compositor.geometryForRuns(proxy, mutableRun, 0);

@@ -327,10 +327,12 @@ paint scheduling includes both exact glyph bounds and all coarse replacement
 bounds, so Auto retains safe batching across disjoint or equal-color paints.
 Adding coarse bounds invalidates cached dependencies even at an unchanged zoom;
 subsequent exact/coarse selection changes reuse those conservative dependencies.
-Text with Multiply blending stays exact. In native renderers, scenes requiring
-effect composition use text LOD too: compositor spans draw the plan's selected
-IDs, while soft-mask contents and single knockout objects draw exact glyphs.
-Three.js still keeps every glyph exact in such scenes.
+Text with Multiply blending stays exact. Scenes requiring effect composition
+use text LOD too: compositor spans draw the plan's selected IDs. Native soft-mask
+contents and single knockout objects draw exact glyphs. In Three.js, text
+batches of such scenes map each coarse ID to the first glyph it replaces, so a
+span covering only some of a batch's paints keeps their coarse text; a knockout
+group draws a coarse run with that glyph's object.
 Readable text and primitive color overrides also retain exact glyphs. This keeps direct rendering practical for
 large books without changing HEP data. Three batches consume selected exact or
 coarse IDs directly, without scanning the full glyph store. Its shared paint plan

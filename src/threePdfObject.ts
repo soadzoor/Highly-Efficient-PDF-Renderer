@@ -2926,7 +2926,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     if (this.isDisposed) {
       return;
     }
-    const nextMode: TextLodMode = this.paintVisibility.requiresCompositing || mode === "off" ? "off" : "auto";
+    const nextMode: TextLodMode = mode === "off" ? "off" : "auto";
     this.rendererConfig.textLodMode = nextMode;
     this.markPageAppearanceChanged();
     this.renderer.setTextLodMode?.(nextMode);
@@ -5170,7 +5170,7 @@ function* createThreePdfMaterialSteps(loadedScene: ThreePdfSceneSource, renderer
     const compactedStrokeLayer: ThreeCompactedStrokeLayer | null = null;
     yield;
 
-    const textLodLayer = ThreeTextLodLayer.create(loadedScene.scene, sceneRequiresPaintCompositing(loadedScene.scene) ? "off" : rendererConfig.textLodMode, pageTransforms);
+    const textLodLayer = ThreeTextLodLayer.create(loadedScene.scene, rendererConfig.textLodMode, pageTransforms);
     owned.push(textLodLayer);
     yield;
     let textMaterialLayer: ThreeMaterialTextLayer;

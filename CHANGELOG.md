@@ -25,12 +25,12 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   edition, six groups and twelve blend-mode paints turned off text LOD for the
   whole document, so the overview drew all 2.1 million glyphs exactly. The
   paint scheduler also gave up on documents with that many pages and paints,
-  which left about 11,800 draws per frame. Native WebGL and WebGPU now apply
-  text LOD in documents with transparency groups. Soft-mask contents and
-  single knockout objects still draw exact glyphs. The page scheduler now
-  handles any page count, in every renderer. At the fit-all view this
-  document now draws about 74,000 text instances in about 540 batches. Three.js
-  still draws every glyph exactly in documents with transparency groups.
+  which left about 11,800 draws per frame. Native WebGL and WebGPU and the
+  Three.js integration now apply text LOD in documents with transparency
+  groups. In native renderers, soft-mask contents and single knockout objects
+  still draw exact glyphs; Three.js simplifies those too. The page scheduler
+  now handles any page count, in every renderer. At the fit-all view this
+  document now draws about 74,000 text instances in about 540 batches.
 - Show a pointer cursor over the options of the Reader toolbar's Layout
   dropdown, not only over its button. Browsers that support customizable
   selects (`appearance: base-select`) now draw the option list in the page,
