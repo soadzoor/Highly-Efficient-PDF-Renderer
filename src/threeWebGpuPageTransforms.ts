@@ -22,8 +22,10 @@ function call(fn: unknown, args: Record<string, unknown>): never { return (fn as
 export function pageProjectionNode(document: THREE.Matrix4, binding?: ThreePageBinding): { matrix: never; units?: never; finish(material: NodeMaterial): void } {
   const original = TSL.uniform(document) as never;
   if (!binding) return { matrix: original, finish() {} };
+  // A constant page is a uniform: a literal would make one WGSL module and
+  // pipeline per page instead of one shared by every page's material.
   const page = binding.owners ? call(ownerFn, { owners: TSL.textureLoad(binding.owners), index: TSL.attribute(binding.attribute!, "float") })
-    : binding.page === undefined ? TSL.attribute("aPageIndex", "float") : TSL.float(binding.page);
+    : binding.page === undefined ? TSL.attribute("aPageIndex", "float") : TSL.uniform(binding.page, "float");
   const parameters = call(parameterFn, { parameters: TSL.textureLoad(binding.table.parameters), page });
   return {
     matrix: call(matrixFn, { document: original, matrices: TSL.textureLoad(binding.table.matrices), page }),

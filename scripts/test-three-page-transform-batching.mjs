@@ -313,6 +313,29 @@ try {
         if(backend==='webgpu') assert.match(build(material,entry.mesh.geometry).vertexShader,/heprPageProjection/);
         else assert.equal(material.uniforms.uPageMatrices.value,table.matrices,'clipped material keeps the shared table');
       }
+      // One program per paint kind, whatever the page count: a scanned book has
+      // a canonical image per page, and per-page sources stalled the GPU process.
+      const programs=new Map(),pages=new Map(),group=(map,key)=>map.get(key)??map.set(key,new Set()).get(key);
+      const nodePages=material=>{
+        const seen=new Set(),values=new Set(),visit=node=>{
+          if(!node?.isNode||seen.has(node)) return;
+          seen.add(node);
+          if(node.parameters?.page?.isUniformNode) values.add(node.parameters.page.value);
+          for(const child of node.getChildren()) visit(child);
+        };
+        visit(material.vertexNode);
+        assert.equal(values.size,1,'a WebGPU page paint reads one page uniform');
+        return [...values][0];
+      };
+      for(const entry of [...raster.rasterEntries,...gradient.entries]) {
+        const kind=entry.mesh.userData.heprDrawRun.kind,material=entry.material;
+        const shader=backend==='webgpu'?build(material,entry.mesh.geometry):material;
+        group(programs,kind).add(`${shader.vertexShader}\n${shader.fragmentShader}`);
+        group(pages,kind).add(backend==='webgpu'?nodePages(material):material.uniforms.uPageIndex.value);
+      }
+      assert.deepEqual([...programs.keys()].sort(),['gradient-fill','gradient-stroke','raster']);
+      for(const [kind,sources] of programs) assert.equal(sources.size,1,`${backend} ${kind} paints on two pages share one program`);
+      for(const [kind,values] of pages) assert.deepEqual([...values].sort(),[0,1],`${kind} paints select their page by uniform`);
       const origins=Uint32Array.of(1,0,1),mapped=table.instances('stroke',{...data,segmentCount:3},origins);
       assert.deepEqual([...mapped.owners.image.data.slice(0,3)],[1,0,1],'stroke LOD uses canonical primitive ownership');
       const frames=Array.from({length:2},(_,i)=>{

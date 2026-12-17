@@ -13,6 +13,12 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   stops being hidden as a whole. While zooming dense plans, fills could
   briefly cover the hatches and lines beneath them. Reported in #16 by
   @santerihanninen.
+- Stop multi-page documents with an image or gradient on many pages, such as
+  scanned books, from hanging the browser in the Three.js integration at
+  "Preparing shaders and GPU resources…". Shared page drawing wrote each page
+  number into the shader source, so both backends compiled one WebGL program
+  or WebGPU pipeline per page; 614 scanned pages kept the GPU process busy for
+  minutes. Pages now share one program and select their page with a uniform.
 
 ## [0.2.5] - 2026-12-04
 

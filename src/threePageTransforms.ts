@@ -189,14 +189,17 @@ function texture(data: Float32Array, width: number, height: number, format: THRE
 /** Install before clip/Multiply clones, which share these uniform references. */
 export function bindRawPageTransform(material: THREE.Material, binding?: ThreePageBinding): void {
   if (!binding || !(material instanceof THREE.RawShaderMaterial)) return;
+  // A constant page is a uniform, not a literal: per-page sources would compile
+  // one program per page, e.g. for every scanned page image of a book.
   const page = binding.owners ? `int(texelFetch(uPageOwners, ivec2(int(${binding.attribute}) % uPageOwnerWidth, int(${binding.attribute}) / uPageOwnerWidth), 0).r)`
-    : binding.page === undefined ? "int(aPageIndex)" : String(binding.page);
+    : binding.page === undefined ? "int(aPageIndex)" : "uPageIndex";
   const declaration = "uniform mat4 uLocalToClip;";
   if (!material.vertexShader.includes(declaration)) throw new Error("Page shader has no document projection.");
   const code = `uniform mat4 uDocumentToClip;
     uniform highp sampler2D uPageMatrices;
     uniform highp sampler2D uPageParameters;
-    ${binding.owners ? "uniform highp sampler2D uPageOwners; uniform int uPageOwnerWidth;" : binding.page === undefined ? "in float aPageIndex;" : ""}
+    ${binding.owners ? "uniform highp sampler2D uPageOwners; uniform int uPageOwnerWidth;"
+      : binding.page === undefined ? "in float aPageIndex;" : "uniform int uPageIndex;"}
     int heprPageIndex();
     mat4 heprPageProjection() {
       int p = heprPageIndex();
@@ -219,5 +222,5 @@ export function bindRawPageTransform(material: THREE.Material, binding?: ThreePa
   if (binding.owners) {
     material.uniforms.uPageOwners = { value: binding.owners };
     material.uniforms.uPageOwnerWidth = { value: binding.owners.image.width };
-  }
+  } else if (binding.page !== undefined) material.uniforms.uPageIndex = { value: binding.page };
 }
