@@ -19,6 +19,12 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   number into the shader source, so both backends compiled one WebGL program
   or WebGPU pipeline per page; 614 scanned pages kept the GPU process busy for
   minutes. Pages now share one program and select their page with a uniform.
+- Keep the image preparation worker in use after the main thread is blocked
+  for more than 30 seconds. Its timeout could fire before an already finished
+  reply was handled, log "Raster preparation worker timed out", and move all
+  later image preparation onto the main thread for the rest of the session.
+  The timeout now counts only time in which the main thread was responsive, so
+  it still retires a worker that has really stopped responding.
 
 ## [0.2.5] - 2026-12-04
 

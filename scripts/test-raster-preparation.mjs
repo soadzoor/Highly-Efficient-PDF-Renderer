@@ -150,7 +150,76 @@ try {
   }
   await assert.rejects(finishRasterUpdateStepsAsync(aborted(), () => {}), error => error.name === "AbortError");
   assert(cleanup); assert.equal(sends.length, sendCount, "cache hits avoid pixel preparation");
-  console.log("Raster preparation: exact bytes, cooperative yielding, packed transport, serialized worker fallback, cache bounds and cancellation passed.");
+
+  {
+    // A main thread blocked past the deadline (e.g. by synchronous shader
+    // compilation) runs the overdue watchdog before a reply that is already
+    // queued. That reply must not be mistaken for a hung worker.
+    const timerApi = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+    const performanceDescriptor = Object.getOwnPropertyDescriptor(globalThis, "performance");
+    const timers = [], posted = [], manualWorkers = [], blockedWarnings = [];
+    let clock = 0;
+    class ManualWorker {
+      constructor() { manualWorkers.push(this); }
+      postMessage(message) { posted.push({ worker: this, message }); }
+      terminate() { this.terminated = true; }
+    }
+    // Fire overdue timers in due order, as a thread returning from a block does.
+    const runDue = () => {
+      for (;;) {
+        const timer = timers.filter(item => !item.cleared && item.due <= clock).sort((a, b) => a.due - b.due)[0];
+        if (!timer) return;
+        timer.cleared = true; timer.callback();
+      }
+    };
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const advance = async milliseconds => { clock += milliseconds; runDue(); await settle(); };
+    try {
+      Object.defineProperty(globalThis, "performance", { configurable: true, value: { now: () => clock } });
+      globalThis.setTimeout = (callback, milliseconds = 0) => {
+        const timer = { callback, due: clock + milliseconds, cleared: false };
+        timers.push(timer); return timer;
+      };
+      globalThis.clearTimeout = timer => { if (timer) timer.cleared = true; };
+      globalThis.Worker = ManualWorker;
+      console.warn = (...args) => blockedWarnings.push(args);
+      // A fresh module: the shared one above has already retired its worker.
+      const { prepareRasterPixels: prepare } = await import("../src/rasterPreparation.ts?blocked-main-thread");
+      const expected = buildPreparedRasterPixels(workerSource, workerPlan);
+      const reply = () => posted.at(-1).worker.onmessage({ data: { result: structuredClone(expected) } });
+
+      const delayed = prepare(workerSource, workerPlan);
+      await settle(); assert.equal(posted.length, 1);
+      await advance(500);
+      clock += 45_000; runDue(); reply(); await settle();
+      assert.deepEqual(blockedWarnings, [], "a blocked main thread does not time out a finished worker");
+      assert(!manualWorkers[0].terminated);
+      assert.deepEqual(await delayed, expected, "a reply queued during a blocked main thread is accepted");
+
+      const next = prepare(workerSource, workerPlan);
+      await settle(); assert.equal(posted.at(-1).worker, manualWorkers[0], "the worker stays in use after a block");
+      reply(); assert.deepEqual(await next, expected);
+
+      let settled = false;
+      const hung = prepare(workerSource, workerPlan).finally(() => { settled = true; });
+      await settle();
+      for (let tick = 0; tick < 20; tick++) await advance(1_000);
+      await advance(60_000);
+      for (let tick = 0; tick < 9; tick++) await advance(1_000);
+      assert(!manualWorkers[0].terminated, "blocked time does not count towards a hung worker's deadline");
+      await advance(1_000);
+      assert(manualWorkers[0].terminated, "30 s of responsive waiting still retires a hung worker");
+      while (!settled) await advance(1);
+      assert.deepEqual(await hung, expected, "the hung job completes cooperatively");
+      assert.equal(blockedWarnings.length, 1);
+      assert.match(String(blockedWarnings[0].at(-1)?.message), /timed out/);
+    } finally {
+      globalThis.setTimeout = timerApi.setTimeout; globalThis.clearTimeout = timerApi.clearTimeout;
+      if (performanceDescriptor) Object.defineProperty(globalThis, "performance", performanceDescriptor);
+      else delete globalThis.performance;
+    }
+  }
+  console.log("Raster preparation: exact bytes, cooperative yielding, packed transport, serialized worker fallback, blocked-thread worker deadline, cache bounds and cancellation passed.");
 } finally {
   globalThis.Worker = originalWorker; console.warn = warn;
   if (originalOnmessage) Object.defineProperty(globalThis, "onmessage", originalOnmessage); else delete globalThis.onmessage;

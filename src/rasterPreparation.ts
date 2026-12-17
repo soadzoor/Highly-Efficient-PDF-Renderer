@@ -7,6 +7,30 @@ let unavailable = false;
 let queue = Promise.resolve();
 let idle: ReturnType<typeof setTimeout> | undefined;
 
+/** Responsive main-thread time a reply may take before the worker counts as hung. */
+const WORKER_REPLY_TIMEOUT_MS = 30_000;
+const WATCHDOG_INTERVAL_MS = 1_000;
+
+/**
+ * Expire after the main thread has been responsive for `timeoutMs`. A late
+ * tick means the main thread was blocked, e.g. waiting on shader compilation;
+ * a reply finished meanwhile can still be queued behind the tick, so
+ * blocked time never counts. Throttled background tabs only pause the deadline.
+ */
+function startResponsiveDeadline(timeoutMs: number, expire: () => void): () => void {
+  let elapsed = 0, last = performance.now();
+  let timer: ReturnType<typeof setTimeout>;
+  const tick = (): void => {
+    const now = performance.now(), gap = now - last;
+    last = now;
+    if (gap >= 0 && gap <= WATCHDOG_INTERVAL_MS * 2) elapsed += gap;
+    if (elapsed >= timeoutMs) expire();
+    else timer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
+  };
+  timer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
+  return () => clearTimeout(timer);
+}
+
 /** One shared worker prevents simultaneous page refinements from multiplying decoded memory. */
 export function prepareRasterPixels(source: RasterTileSource, plan: RasterTilePlan): Promise<PreparedRasterPixels> {
   const task = queue.then(async () => {
@@ -26,12 +50,13 @@ export function prepareRasterPixels(source: RasterTileSource, plan: RasterTilePl
         const input = { width: source.width, height: source.height,
           data: monochrome ? new Uint8Array(0) : source.data, monochrome: workerMonochrome };
         return await new Promise<PreparedRasterPixels>((resolve, reject) => {
-          const deadline = setTimeout(() => reject(new Error("Raster preparation worker timed out.")), 30_000);
-          active.onmessage = event => { clearTimeout(deadline); event.data.error ? reject(new Error(event.data.error)) : resolve(event.data.result); };
-          active.onerror = event => { clearTimeout(deadline); reject(new Error(event.message || "Raster preparation worker failed.")); };
-          active.onmessageerror = () => { clearTimeout(deadline); reject(new Error("Raster preparation worker returned invalid data.")); };
+          const stop = startResponsiveDeadline(WORKER_REPLY_TIMEOUT_MS,
+            () => reject(new Error("Raster preparation worker timed out.")));
+          active.onmessage = event => { stop(); event.data.error ? reject(new Error(event.data.error)) : resolve(event.data.result); };
+          active.onerror = event => { stop(); reject(new Error(event.message || "Raster preparation worker failed.")); };
+          active.onmessageerror = () => { stop(); reject(new Error("Raster preparation worker returned invalid data.")); };
           try { active.postMessage({ source: input, plan }); }
-          catch (error) { clearTimeout(deadline); reject(error); }
+          catch (error) { stop(); reject(error); }
         });
       } catch (error) {
         worker?.terminate(); worker = null; unavailable = true;
