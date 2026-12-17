@@ -31,6 +31,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   handles any page count, in every renderer. At the fit-all view this
   document now draws about 74,000 text instances in about 540 batches. Three.js
   still draws every glyph exactly in documents with transparency groups.
+- Show a pointer cursor over the options of the Reader toolbar's Layout
+  dropdown, not only over its button. Browsers that support customizable
+  selects (`appearance: base-select`) now draw the option list in the page,
+  styled like the toolbar. Other browsers keep their native list, where an
+  option's cursor cannot be styled.
 
 ## [0.2.6] - 2026-12-17
 
