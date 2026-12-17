@@ -6,6 +6,8 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-17
+
 ### Fixed
 
 - Stop Three.js mixed vector batching from drawing a layer's ordinary batches
@@ -1126,7 +1128,7 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   shadings, and physical press calibration are tracked in the
   [follow-up checklist](docs/development.md#font-local-postscript-follow-ups).
 
-[Unreleased]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.6...HEAD
 [0.1.57]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.56...v0.1.57
 [0.1.58]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.57...v0.1.58
 [0.1.59]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.58...v0.1.59
@@ -1148,3 +1150,4 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 [0.2.3]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.2...v0.2.3
 [0.2.4]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.3...v0.2.4
 [0.2.5]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.4...v0.2.5
+[0.2.6]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.5...v0.2.6
