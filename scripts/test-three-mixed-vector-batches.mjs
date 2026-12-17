@@ -175,7 +175,21 @@ try {
   entry.fill.mesh.add(foreign); entry.mixed.update(entry.roots, host, camera);
   assert.equal(entry.fill.mesh.visible, true, "a layer with other children stays visible");
   assert.equal(activeSources(entry).length, 0, "its mixed batches are hidden individually");
-  entry.mixed.restore(); entry.fill.mesh.remove(foreign); foreign.geometry.dispose(); foreign.material.dispose();
+  entry.mixed.restore(); entry.fill.mesh.remove(foreign);
+  // A deferred layer whose selection changes in the frame it stops hiding whole
+  // writes its stale IDs, which shows its batches; they must then be suppressed.
+  entry.refresh(); entry.mixed.update(entry.roots, host, camera);
+  assert.equal(strokeRuns.deferredInstanceWrites, true);
+  entry.mixed.restore();
+  entry.stroke.updateFrameWithVisibleSegmentIds(view, viewport, withoutFirst, withoutFirst.length);
+  entry.stroke.mesh.add(foreign); entry.mixed.update(entry.roots, host, camera);
+  assert.equal(strokeRuns.deferredInstanceWrites, false, "a layer hidden per batch draws its own IDs again");
+  assert.equal(entry.stroke.mesh.visible, true);
+  assert.equal(activeSources(entry).length, 0, "ending a deferral does not re-show suppressed batches");
+  const releasedIds = entry.stroke.mesh.children.filter(mesh => mesh.userData.heprDrawRun).flatMap(mesh =>
+    Array.from(mesh.geometry.getAttribute("aSegmentIndex").array.subarray(0, mesh.geometry.instanceCount)));
+  assert.deepEqual(releasedIds.sort((a, b) => a - b), Array.from(withoutFirst), "and its IDs match the selection");
+  entry.mixed.restore(); entry.stroke.mesh.remove(foreign); foreign.geometry.dispose(); foreign.material.dispose();
   entry.refresh();
   const barrier = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
   barrier.userData.heprDrawRun = { kind: "text", first: 0, count: 1 };

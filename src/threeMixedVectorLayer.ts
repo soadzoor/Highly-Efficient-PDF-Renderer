@@ -138,9 +138,11 @@ export class ThreeMixedVectorLayer {
     this.deferredOwners.clear();
   }
 
+  /** Defers the owners of the layers suppress() will hide whole; it must run before suppress(). */
   private updateDeferredWrites(): void {
     const owners = new Set<ThreeVectorDrawRuns>();
-    for (const parent of this.suppressedParents) {
+    for (const { parent } of this.hiddenParents) {
+      if (drawsItself(parent)) continue;
       const owner = threeVectorDrawRunsOf(parent);
       if (owner) owners.add(owner);
     }
@@ -181,8 +183,10 @@ export class ThreeMixedVectorLayer {
       this.syncUniforms();
       if (!this.ready) this.prepare(host, camera);
       if (!this.ready) return false;
-      this.suppress();
+      // Ending a deferral rewrites the owner's batches and shows them again, so
+      // nothing that may update source batches can follow suppress().
       this.updateDeferredWrites();
+      this.suppress();
       this.active = true;
       this.group.visible = this.fillRenderingEnabled || this.strokeRenderingEnabled;
       const profile = getThreeRenderPerformance();

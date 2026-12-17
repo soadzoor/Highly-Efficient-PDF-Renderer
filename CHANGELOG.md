@@ -6,6 +6,14 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop Three.js mixed vector batching from drawing a layer's ordinary batches
+  for one frame on top of the mixed batch, out of paint order, when the layer
+  stops being hidden as a whole. While zooming dense plans, fills could
+  briefly cover the hatches and lines beneath them. Reported in #16 by
+  @santerihanninen.
+
 ## [0.2.5] - 2026-12-04
 
 ### Fixed
