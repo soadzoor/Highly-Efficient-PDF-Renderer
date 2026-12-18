@@ -8,6 +8,7 @@ export const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 export const fastTests = [
   "test-runner",
   "changelog",
+  "release",
   "editor-session",
   "pdf-creation",
   "pdf-composition",

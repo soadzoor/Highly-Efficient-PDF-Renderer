@@ -1,6 +1,6 @@
 {
   "name": "@soadzoor/hepr",
-  "version": "0.2.7",
+  "version": "0.2.6",
   "description": "Highly-Efficient-PDF-Renderer is a GPU-first PDF renderer for large technical documents, floorplans, books, and more, using the latest technologies and various tricks to achieve high performance and visual fidelity.",
   "license": "MIT",
   "type": "module",
@@ -105,7 +105,7 @@
     "build:all": "npm run build && npm run build:lib",
     "changelog:check": "node scripts/changelog.mjs check",
     "changelog:preview": "node scripts/changelog.mjs preview",
-    "release-new-version": "npm version patch && git push --follow-tags",
+    "release-new-version": "node scripts/release.mjs",
     "preversion": "npm run changelog:check -- --unreleased && npm test",
     "version": "npm run build:all && node scripts/changelog.mjs finalize && git add -- CHANGELOG.md",
     "pack:local": "npm run build:lib && npm pack",

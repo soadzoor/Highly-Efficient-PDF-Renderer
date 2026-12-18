@@ -119,6 +119,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ### Fixed
 
+- Make `release-new-version` and `release-and-deploy` safe to retry after a
+  failed version step. Before a commit, restore npm's version edits, the
+  local lockfile and pending changelog notes. After a release commit, retry
+  the missing tag, push or deployment without bumping the version again.
 - Open PDFs with embedded TrueType subsets whose format 4 `cmap` subtable
   declares a length past the end of the `cmap` table, instead of failing with
   "The sfnt format 4 cmap is malformed". Like FreeType, the length is now

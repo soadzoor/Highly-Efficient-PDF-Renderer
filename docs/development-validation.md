@@ -94,29 +94,46 @@ clean working tree before creating its version commit. Then run:
 npm run release-new-version
 ```
 
-This command uses `npm version patch` and pushes the resulting commit and tag
-with `git push --follow-tags`. The npm lifecycle performs these steps:
+The release script saves a local copy of `package.json`, `package-lock.json`
+if present, and `CHANGELOG.md` before calling `npm version patch`. The npm
+lifecycle performs these steps.
 
 1. `preversion` validates nonempty `Unreleased` notes and runs `npm test`.
 2. npm bumps the package version.
 3. `version` runs `npm run build:all` with the new version, moves the pending
    notes into a dated version section using the current UTC date, updates the
    comparison links, and stages the changelog for npm's version commit.
-4. npm commits the package version and changelog together, creates its tag, and
-   the release command pushes them.
+4. npm commits the package version and changelog together and creates its tag.
 
-The next patch after `0.1.56` is `0.1.57`; the release command determines and
-writes the version, so leave pending notes under `Unreleased` until then. The
-finalizer leaves an empty `Unreleased` section ready for subsequent changes.
+The release command pushes the commit and annotated tag with
+`git push --follow-tags`. Leave pending notes under `Unreleased` until then.
+The finalizer leaves an empty `Unreleased` section ready for subsequent changes.
 
 `npm run release-and-deploy` runs the same release command and then builds and
 pushes the demo artifacts. npm publication runs separately in GitHub Actions;
 successful local completion or demo deployment does not confirm publication.
 
-If a build or version hook fails after the version bump, stop and inspect the
-working tree: the package version may already be modified. Resolve the failure
-and review that state before retrying; rerunning blindly can bump it again.
-A push failure can likewise leave a completed local release commit and tag.
+### Retrying a local release
+
+Fix the reported problem and rerun the same npm script. Use the release
+scripts for this recovery behavior. Calling `npm version patch` directly
+bypasses it.
+
+- If a build, check or commit fails before the release commit exists, the
+  script restores the original release files and unstages its own edits.
+  After a hard interruption the next run checks the saved copy first.
+- If npm committed but tagging failed, the script verifies the parent,
+  version, changelog and changed files before retrying the tag. A conflicting
+  tag or unrelated edit stops recovery. The script prints the backup path
+  when it needs manual review. Use `git rev-parse --git-path hepr-pending-release.json`
+  to locate it. Inspect the files and reconcile any edits before removing
+  a stale backup.
+- If a push or demo deployment failed, retry from the same tagged commit.
+  The script checks the released version and empty `Unreleased` section,
+  retries the push and leaves the version unchanged. `release-and-deploy`
+  then retries deployment. The deploy checkout must still be clean.
+
+### Publication in GitHub Actions
 
 On a release tag, CI checks that the tag, package version and latest dated
 changelog version agree. The **Publish to npm** workflow publishes the package,
@@ -129,8 +146,7 @@ three attempts, waiting 10 and then 20 seconds, while keeping provenance enabled
 Other publication errors fail immediately. If a version is missing from npm,
 open the failed **Publish to npm** run in GitHub Actions and choose **Re-run failed
 jobs**. This retries the existing tag without changing its version or Git history.
-Do not rerun `release-new-version` or `release-and-deploy` to repair publication:
-they create another patch version.
+A local retry cannot restart publication for an existing remote tag.
 
 If npm publication succeeded but the GitHub Release step failed, rerun that
 workflow job. It skips npm publication only when the registry identifies the
