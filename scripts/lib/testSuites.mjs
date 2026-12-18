@@ -304,6 +304,8 @@ export const fastTests = [
   "webgl-raster-atlas-batches",
   "webgpu-raster-strip-batches",
   "three-raster-strip-batches",
+  "three-raster-texture-batches",
+  "three-shared-samplers",
   "three-raster-paint-order",
   "three-page-background-batching",
   "three-page-transforms",

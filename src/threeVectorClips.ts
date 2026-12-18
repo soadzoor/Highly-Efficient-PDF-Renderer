@@ -6,6 +6,7 @@ import { copyThreePaintFold } from "./threePaintFold";
 import { getEditorSceneTranslationHint } from "./editorScenePreview";
 import { editorPreviewRectangleClipTexels, type EditorPreviewSceneUpdate } from "./editorPreviewSceneUpdate";
 import { patchThreeEditorPreviewTexture } from "./threeEditorPreview";
+import { pinThreeSharedSamplers } from "./threeSharedSamplers";
 
 const materialTextures = new WeakMap<THREE.Material, THREE.DataTexture>();
 type NodeClipCloner = (source: THREE.Material, target: THREE.Material, clipIndex: number | null, texture: THREE.DataTexture) => void;
@@ -129,8 +130,14 @@ export function initializeThreeVectorClip(material: THREE.Material, texture: THR
     material.uniforms.uPdfShapeOnly ??= { value: 0 };
     material.uniforms.uVectorClipTex = { value: texture };
     material.uniforms.uVectorClipIndex = { value: -1 };
+    // Every PDF program samples the clip store: keep it on one texture unit.
+    if (material.fragmentShader.includes(THREE_VECTOR_CLIP_SAMPLER)) {
+      material.vertexShader = pinThreeSharedSamplers(material.vertexShader, ["uVectorClipTex"]);
+    }
   }
 }
+
+const THREE_VECTOR_CLIP_SAMPLER = "uniform highp sampler2D uVectorClipTex;";
 
 /** Each clip gets its own constant uniform; camera/color/geometry nodes remain shared. */
 export function createThreeVectorClipMaterial(source: THREE.Material, clipIndex?: number): THREE.Material {

@@ -38,6 +38,11 @@ export class RasterResolutionPlanner {
   private sources: readonly RasterResolutionSource[] | undefined;
   private readonly cache = new Map<string, SceneRasterMemoryPlan>();
   private readonly singleChannelMonochrome: boolean;
+  /** Display sizes of the latest call, two values per source, reused every frame. */
+  private display = new Float64Array(0);
+  /** The latest call's inputs and plan: panning at one zoom asks for it again every frame. */
+  private latest: { maxTextureSize: number; availableBytes: number | undefined; budget: number;
+    format: RasterCompressionFormat | null | undefined; display: Float64Array; plan: SceneRasterMemoryPlan } | null = null;
 
   constructor(singleChannelMonochrome = true) { this.singleChannelMonochrome = singleChannelMonochrome; }
 
@@ -62,7 +67,12 @@ export class RasterResolutionPlanner {
   plan(sources: readonly RasterResolutionSource[], maxTextureSize: number,
     view: RasterResolutionView | null, availableBytes?: number,
     format?: RasterCompressionFormat | null): SceneRasterMemoryPlan {
-    const displaySources = sources.map((source, index) => {
+    // Both renderers plan every frame. Sizes go to a reused array, and the
+    // latest inputs are compared value by value before any key is built, so a
+    // frame that only pans allocates nothing here.
+    const display = this.display.length === sources.length * 2 ? this.display : (this.display = new Float64Array(sources.length * 2));
+    for (let index = 0; index < sources.length; index++) {
+      const source = sources[index];
       const previewTier = Math.max(0, Math.ceil(Math.log2(Math.max(source.width, source.height) / PREVIEW_SIZE)));
       const demand = view ? projectedDemand(source, index, view) : null;
       let tier = previewTier;
@@ -80,22 +90,29 @@ export class RasterResolutionPlanner {
       // Keep the bounded parse-time derivative until the view needs more detail.
       const derivative = source.gpuPreparation ?? (!source.monochrome && source.compressionEligible && source.gpuCompression?.format === format
         ? source.gpuCompression : undefined);
-      return { width: source.width, height: source.height,
-        displayWidth: Math.min(source.width, Math.max(1, Math.floor(source.width / 2 ** tier), derivative?.plan.width ?? 0)),
-        displayHeight: Math.min(source.height, Math.max(1, Math.floor(source.height / 2 ** tier), derivative?.plan.height ?? 0)),
-        ...(this.singleChannelMonochrome && source.monochrome ? { monochrome: source.monochrome, reducedMonochrome: true } : {}),
-        compressionEligible: source.compressionEligible, preferCompression: source.preferCompression,
-        allocationCopies: source.allocationCopies };
-    });
-    if (this.sources !== sources) { this.sources = sources; this.cache.clear(); }
-    const key = `${maxTextureSize}:${availableBytes}:${automaticRasterMemoryBudget().bytes}:${format}:` +
+      display[index * 2] = Math.min(source.width, Math.max(1, Math.floor(source.width / 2 ** tier), derivative?.plan.width ?? 0));
+      display[index * 2 + 1] = Math.min(source.height, Math.max(1, Math.floor(source.height / 2 ** tier), derivative?.plan.height ?? 0));
+    }
+    if (this.sources !== sources) { this.sources = sources; this.cache.clear(); this.latest = null; }
+    const budget = automaticRasterMemoryBudget().bytes;
+    const latest = this.latest;
+    if (latest && latest.maxTextureSize === maxTextureSize && latest.availableBytes === availableBytes &&
+      latest.budget === budget && latest.format === format && sameValues(latest.display, display)) return latest.plan;
+    const displaySources = sources.map((source, index) => ({ width: source.width, height: source.height,
+      displayWidth: display[index * 2], displayHeight: display[index * 2 + 1],
+      ...(this.singleChannelMonochrome && source.monochrome ? { monochrome: source.monochrome, reducedMonochrome: true } : {}),
+      compressionEligible: source.compressionEligible, preferCompression: source.preferCompression,
+      allocationCopies: source.allocationCopies }));
+    const key = `${maxTextureSize}:${availableBytes}:${budget}:${format}:` +
       displaySources.map(source => `${source.displayWidth},${source.displayHeight}`).join(";");
-    const cached = this.cache.get(key);
-    if (cached) return cached;
-    const plan = planSceneRasterMemory(displaySources, maxTextureSize, availableBytes, format);
-    // Reserve passes use a second key. Never retain an unbounded history of zoom levels.
-    if (this.cache.size >= 4) this.cache.clear();
-    this.cache.set(key, plan);
+    let plan = this.cache.get(key);
+    if (!plan) {
+      plan = planSceneRasterMemory(displaySources, maxTextureSize, availableBytes, format);
+      // Reserve passes use a second key. Never retain an unbounded history of zoom levels.
+      if (this.cache.size >= 4) this.cache.clear();
+      this.cache.set(key, plan);
+    }
+    this.latest = { maxTextureSize, availableBytes, budget, format, display: display.slice(), plan };
     return plan;
   }
 
@@ -122,7 +139,7 @@ export class RasterResolutionPlanner {
     this.failures.set(index, this.key(index, plan.plans[index], plan.compressionFormats[index]));
   }
 
-  invalidate(): void { this.cache.clear(); this.failures.clear(); }
+  invalidate(): void { this.cache.clear(); this.latest = null; this.failures.clear(); }
 
   private key(index: number, plan: RasterTilePlan, format: RasterCompressionFormat | null): string {
     return `${index}:${plan.width}:${plan.height}:${format}`;
@@ -134,25 +151,38 @@ function projectedDemand(source: RasterResolutionSource, index: number, view: Ra
   const projection = view.projection ? view.projection(index) : view.localToClip;
   if (projection === null) return null;
   const m = source.matrix;
-  const points = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => {
+  // Corners (0,0), (1,0), (0,1), (1,1) of the image, in that order. Every
+  // renderer asks for each image on every frame, so nothing is allocated.
+  const points = cornerPoints;
+  for (let corner = 0; corner < 4; corner++) {
+    const u = corner & 1, v = corner >> 1;
     const x = m[0] * u + m[2] * v + m[4], y = m[1] * u + m[3] * v + m[5];
     if (projection) {
       const w = projection[3] * x + projection[7] * y + projection[15];
-      if (!(w > 1e-8)) return null;
-      return [(projection[0] * x + projection[4] * y + projection[12]) / w * view.width / 2 + view.width / 2,
-        (projection[1] * x + projection[5] * y + projection[13]) / w * view.height / 2 + view.height / 2];
+      // Near-plane intersections have unbounded projected detail; the memory/device limits still cap them.
+      if (!(w > 1e-8)) return 1;
+      points[corner * 2] = (projection[0] * x + projection[4] * y + projection[12]) / w * view.width / 2 + view.width / 2;
+      points[corner * 2 + 1] = (projection[1] * x + projection[5] * y + projection[13]) / w * view.height / 2 + view.height / 2;
+    } else {
+      points[corner * 2] = (x - view.cameraCenterX) * view.zoom + view.width / 2;
+      points[corner * 2 + 1] = (y - view.cameraCenterY) * view.zoom + view.height / 2;
     }
-    return [(x - view.cameraCenterX) * view.zoom + view.width / 2,
-      (y - view.cameraCenterY) * view.zoom + view.height / 2];
-  });
-  // Near-plane intersections have unbounded projected detail; the memory/device limits still cap them.
-  if (points.some(point => point === null)) return 1;
-  const p = points as number[][];
-  const xs = p.map(point => point[0]), ys = p.map(point => point[1]);
+  }
   const margin = 64;
-  if (Math.max(...xs) < -margin || Math.min(...xs) > view.width + margin ||
-      Math.max(...ys) < -margin || Math.min(...ys) > view.height + margin) return null;
-  const distance = (a: number, b: number) => Math.hypot(p[a][0] - p[b][0], p[a][1] - p[b][1]);
+  if (Math.max(points[0], points[2], points[4], points[6]) < -margin ||
+      Math.min(points[0], points[2], points[4], points[6]) > view.width + margin ||
+      Math.max(points[1], points[3], points[5], points[7]) < -margin ||
+      Math.min(points[1], points[3], points[5], points[7]) > view.height + margin) return null;
+  const distance = (a: number, b: number) =>
+    Math.hypot(points[a * 2] - points[b * 2], points[a * 2 + 1] - points[b * 2 + 1]);
   return Math.max(Math.max(distance(0, 1), distance(2, 3)) / source.width,
     Math.max(distance(0, 2), distance(1, 3)) / source.height);
+}
+
+const cornerPoints = new Float64Array(8);
+
+function sameValues(previous: Float64Array, next: Float64Array): boolean {
+  if (previous.length !== next.length) return false;
+  for (let index = 0; index < next.length; index++) if (previous[index] !== next[index]) return false;
+  return true;
 }

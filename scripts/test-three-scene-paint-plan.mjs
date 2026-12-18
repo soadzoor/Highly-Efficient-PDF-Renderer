@@ -148,6 +148,42 @@ try {
   assert.deepEqual(executePlan(blackPlan, black, state, () => true, null), sourceOver);
   assert.equal(blackPlan.reused, false, "restoring black source colors restores the shorter operation plan");
 
+  // An adapter that draws nothing for dropped paints keeps a plan that still
+  // holds every selected paint, until most of what it plans draws nothing.
+  {
+    const dropping = { ...state, drawsDroppedPaints: true };
+    const superset = new ThreeScenePaintPlan();
+    const all = executePlan(superset, scene, dropping, () => true, null);
+    const selected = Uint8Array.from(scene.drawRuns.map(() => 1));
+    selected[6] = 0;
+    assert.deepEqual(executePlan(superset, scene, dropping, () => true, selected), all,
+      "a paint leaving the view keeps the plan that still draws it");
+    assert.equal(superset.reused, true);
+    selected[6] = 1;
+    executePlan(superset, scene, dropping, () => true, selected);
+    assert.equal(superset.reused, true, "a paint returning to the view finds the plan still holds it");
+    selected[6] = 0;
+    executePlan(superset, scene, dropping, () => true, null);
+    const tight = new ThreeScenePaintPlan();
+    assert.deepEqual(executePlan(tight, scene, dropping, () => true, selected),
+      executeOriginal(scene, dropping, () => true, selected));
+    assert.deepEqual(executePlan(tight, scene, dropping, () => true, null), all,
+      "a paint the plan lacks rebuilds it");
+    assert.equal(tight.reused, false);
+    selected.fill(1);
+    for (const index of [0, 1, 2, 3]) selected[index] = 0;
+    executePlan(superset, scene, dropping, () => true, selected);
+    assert.equal(superset.reused, true, "half the planned paints may draw nothing");
+    selected[4] = 0;
+    assert.deepEqual(executePlan(superset, scene, dropping, () => true, selected),
+      executeOriginal(scene, dropping, () => true, selected));
+    assert.equal(superset.reused, false, "a plan where most paints draw nothing is rebuilt for the current selection");
+    const native = new ThreeScenePaintPlan();
+    executePlan(native, scene, state, () => true, null);
+    executePlan(native, scene, state, () => true, Uint8Array.from(scene.drawRuns.map((_, index) => index === 6 ? 0 : 1)));
+    assert.equal(native.reused, false, "other adapters still need the exact selection");
+  }
+
   const plan = new ThreeScenePaintPlan();
   executePlan(plan, scene, state, () => true, null);
   const failing = makeAdapter(state);
@@ -156,7 +192,7 @@ try {
   assert.equal(failing.live.size, 0, "failed replay releases every acquired surface and leaves the caller's backdrop alone");
   plan.clear();
   assert.equal(plan.operations, 0);
-  console.log("Three scene paint plans passed: exact operation/lifetime parity, dynamic mask projections, visibility/culling/scene/proxy/resize/capability invalidation and failure cleanup.");
+  console.log("Three scene paint plans passed: exact operation/lifetime parity, dynamic mask projections, visibility/culling/scene/proxy/resize/capability invalidation, superset reuse and failure cleanup.");
 
   function executePlan(plan, input, state, visible, selected, revision, structure = 0, width = 64,
     colorBatchingEnabled = true, blackDarkenSourceOverEnabled = true) {
@@ -183,6 +219,7 @@ try {
       [key, ["source", "shape", "current", "stats", "initial", "mask"].includes(key) ? value?.id : value]));
     const adapter = {
       blendsPasses: state.blendsPasses,
+      drawsDroppedPaints: state.drawsDroppedPaints,
       acquire() { const surface = { id: ++nextId }; live.add(surface.id); operations.push(["acquire", surface.id]); return surface; },
       release(surface) { assert(live.delete(surface.id)); operations.push(["release", surface.id]); },
       clear(surface, color, bounds) { operations.push(["clear", surface.id, color, bounds, state.projection]); },

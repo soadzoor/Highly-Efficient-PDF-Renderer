@@ -5101,6 +5101,7 @@ function* createThreePdfMaterialSteps(loadedScene: ThreePdfSceneSource, renderer
 
     const rasterMaterialLayer = new ThreeMaterialRasterLayer(loadedScene.scene, {
       pageTransforms,
+      drawPlan,
       previousLayer: previousRasterLayer,
       materialBackend,
       webGpu,

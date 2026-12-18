@@ -2,7 +2,8 @@ import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMater
 import * as THREE from "three";
 import type { Bounds, VectorDrawRun, VectorScene } from "./pdfVectorExtractor";
 import type { ScenePaintMask, ScenePaintNode } from "./scenePaintGraph";
-import { pdfCompositeScissorRect, type PdfCompositeProjector, type PdfCompositeOperation, type ScenePaintCompositorAdapter } from "./scenePaintCompositor";
+import { isSealedPaintSpan, pdfCompositeScissorRect, type PdfCompositeProjector, type PdfCompositeOperation,
+  type ScenePaintCompositorAdapter } from "./scenePaintCompositor";
 import { PDF_COMPOSITE_FRAGMENT_GLSL } from "./pdfCompositeShaders";
 import { setThreePdfShapeOnly } from "./threePdfShape";
 import { canFoldThreePaint, createThreePaintFoldRestorer, hasThreeComputedGradientPaintFold, threeGradientMaskSource, threeGradientMaskVectors,
@@ -161,6 +162,8 @@ interface ProxyEntry {
   frame: number;
   /** Stand-ins taken in that frame, across all of its host batches. */
   uses: number;
+  /** The source's render order when last collected. */
+  renderOrder: number;
 }
 
 interface ProxyLookup {
@@ -171,13 +174,50 @@ interface ProxyLookup {
 interface CachedProxyLookup {
   runs: { kind: VectorDrawRun["kind"]; first: number; count: number }[];
   orders: number[];
+  /** `ThreePaintCompositor.renderOrderRevision` when the lookup was built. */
+  renderOrderRevision: number;
   lookup: ProxyLookup;
+}
+
+const EMPTY_MESHES: readonly CompositorMesh[] = Object.freeze([]);
+
+const unculledPaints = new WeakMap<readonly VectorDrawRun[], { length: number; indices: Uint32Array }>();
+
+/**
+ * Vector layers already account for their active LOD's coverage. Only the
+ * image and gradient paints lack that culling, so only they are tested
+ * against the view, without visiting every paint each frame.
+ */
+function unculledPaintIndices(runs: readonly VectorDrawRun[]): Uint32Array {
+  const cached = unculledPaints.get(runs);
+  if (cached?.length === runs.length) return cached.indices;
+  const found: number[] = [];
+  runs.forEach(({ kind }, index) => {
+    if (kind === "raster" || kind === "gradient-fill" || kind === "gradient-stroke") found.push(index);
+  });
+  const indices = Uint32Array.from(found);
+  unculledPaints.set(runs, { length: runs.length, indices });
+  return indices;
+}
+
+/** Whether a geometry still holds the attributes, and instance data versions, it was copied from. */
+function unchangedAttributes(geometry: THREE.BufferGeometry, saved: PartialGeometrySelection["attributes"]): boolean {
+  let count = 0;
+  for (const name in geometry.attributes) if (name) count++;
+  if (count !== saved.length) return false;
+  for (const { name, attribute, version } of saved) {
+    if (geometry.attributes[name] !== attribute ||
+      (attribute instanceof THREE.InstancedBufferAttribute && attribute.version !== version)) return false;
+  }
+  return true;
 }
 
 interface PartialGeometrySelection {
   source: THREE.BufferGeometry;
   count: number;
   runs: { first: number; count: number }[];
+  /** The requested list itself, when it is sealed and so identifies its runs. */
+  sealedRuns?: readonly VectorDrawRun[];
   attributes: { name: string; attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute; version: number }[];
   index: THREE.BufferAttribute | null;
   /** LOD mappings stay immutable for the lifetime of their scheduled source mesh. */
@@ -236,6 +276,12 @@ void main() { gl_Position=vec4(mix(uRect.xy,uRect.zw,position.xy),0.0,1.0); }`;
 /** Direct Three GL/GPU compositing. Primitive meshes share their canonical GPU geometry. */
 export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.RenderTarget> {
   readonly blendsPasses = true;
+  /**
+   * `selectPaints` drops a paint only when its batch is empty or its image or
+   * gradient lies outside the surface. `draw` skips empty batches, and those
+   * images and gradients reach no pixel of the surface.
+   */
+  readonly drawsDroppedPaints = true;
   readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
   private readonly geometry: THREE.BufferGeometry;
   private readonly passMaterial: THREE.Material;
@@ -259,6 +305,8 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
   /** Numbers frames, so each paint keeps the same stand-in across host batches. */
   private frameId = 0;
   private readonly internalScene = new THREE.Scene();
+  /** The batch a direct WebGL frame is drawing; see renderBatch. */
+  private directMeshes: readonly CompositorMesh[] = EMPTY_MESHES;
   // Every pass and proxy material writes clip position itself, so this camera
   // only satisfies `renderer.render(scene, camera)`. It must still be a concrete
   // camera: WebGPURenderer rebuilds the projection for its own coordinate system
@@ -274,6 +322,10 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
   private proxyRevision = 0;
   private proxyLookups = new WeakMap<readonly VectorDrawRun[], CachedProxyLookup>();
   private singleProxyLookups = new WeakMap<VectorDrawRun, CachedProxyLookup>();
+  /** Bumped by collect() when any source mesh changes its render order. */
+  private renderOrderRevision = 0;
+  /** Per-proxy run lists of sealed spans: frozen, so identity implies content. */
+  private readonly sealedProxyRuns = new WeakSet<readonly VectorDrawRun[]>();
   private project: PdfCompositeProjector | null = null;
   /** This frame's projection of scene coordinates into clip space, if the host gave one. */
   private clipFromData: THREE.Matrix4 | null = null;
@@ -715,6 +767,11 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
     this.prepare(destination, [], ordered.map(proxy => proxy.source.material));
     profile?.beginSection("three.batchGeometry");
     for (const proxy of ordered) {
+      // Nothing selected from an empty batch can draw, such as exact text that
+      // coarse text replaces. Skipping it first also keeps the stand-in slots
+      // of the spans that share it, whose cached selections stay valid.
+      const source = proxy.source.geometry;
+      if (source instanceof THREE.InstancedBufferGeometry && source.instanceCount === 0) continue;
       const use = this.use(proxy);
       const geometry = this.geometryForRuns(proxy, byProxy.get(proxy)!, use);
       if (geometry instanceof THREE.InstancedBufferGeometry && geometry.instanceCount === 0) { proxy.uses--; continue; }
@@ -772,10 +829,15 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
   }
   /** The proxies holding these runs, in source order, each with the runs it holds. */
   private proxiesForRuns(runs: readonly VectorDrawRun[]): ProxyLookup {
+    // A sealed span cannot change, and collect() notices reordered sources, so
+    // its lookup is reused without comparing thousands of runs every frame.
+    // Other callers' runs may be edited in place and are compared in full.
+    const sealed = isSealedPaintSpan(runs) || (runs.length === 1 && Object.isFrozen(runs[0]));
     const cached = runs.length === 1 ? this.singleProxyLookups.get(runs[0]) : this.proxyLookups.get(runs);
-    if (cached && cached.runs.length === runs.length && cached.runs.every((saved, index) =>
-      saved.kind === runs[index].kind && saved.first === runs[index].first && saved.count === runs[index].count) &&
-      cached.lookup.ordered.every((proxy, index) => proxy.source.renderOrder === cached.orders[index])) {
+    if (cached && (sealed ? cached.renderOrderRevision === this.renderOrderRevision
+      : cached.runs.length === runs.length && cached.runs.every((saved, index) =>
+        saved.kind === runs[index].kind && saved.first === runs[index].first && saved.count === runs[index].count) &&
+      cached.lookup.ordered.every((proxy, index) => proxy.source.renderOrder === cached.orders[index]))) {
       getThreeRenderPerformance()?.add("three.cachedProxyLookups");
       return cached.lookup;
     }
@@ -802,9 +864,10 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
     if (ordered.some(proxy => proxy.source.userData.heprScheduled)) {
       ordered.sort((a, b) => a.source.renderOrder - b.source.renderOrder);
     }
+    if (sealed) for (const list of byProxy.values()) this.sealedProxyRuns.add(Object.freeze(list));
     const lookup = { ordered, byProxy };
     const entry = { lookup, orders: ordered.map(proxy => proxy.source.renderOrder),
-      runs: runs.map(({ kind, first, count }) => ({ kind, first, count })) };
+      renderOrderRevision: this.renderOrderRevision, runs: runs.map(({ kind, first, count }) => ({ kind, first, count })) };
     if (runs.length === 1) this.singleProxyLookups.set(runs[0], entry);
     else this.proxyLookups.set(runs, entry);
     return lookup;
@@ -953,7 +1016,7 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
       // Match Three's separate lists even if one paint span contains both
       // opaque and transparent source materials.
       for (let transparent = 0; transparent < 2; transparent++) {
-        for (const mesh of this.internalScene.children as CompositorMesh[]) {
+        for (const mesh of this.directMeshes) {
           if (Number(mesh.material.transparent) === transparent) this.activeGlDirectFrame.draw(mesh, this.internalScene);
         }
       }
@@ -1034,12 +1097,17 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
   }
   private renderBatch(batch: RenderBatch): void {
     this.target(batch.target);
-    if (batch.meshes.length) this.internalScene.add(...batch.meshes);
+    // The direct WebGL frame draws the batch's own list; only a host render
+    // needs the meshes in a scene, which adding and removing them costs.
+    const direct = this.activeGlDirectFrame !== null;
+    if (direct) this.directMeshes = batch.meshes;
+    else if (batch.meshes.length) this.internalScene.add(...batch.meshes);
     try {
       this.hostRender(batch.draws === 0, () => `${batch.meshes.length} mesh(es), ${batch.draws} paint draw(s) -> ` +
         surfaceLabel(batch.target));
     } finally {
-      this.internalScene.clear();
+      if (direct) this.directMeshes = EMPTY_MESHES;
+      else this.internalScene.clear();
       // A render that failed may have stopped between a mesh's hooks.
       this.afterDraw();
     }
@@ -1197,11 +1265,7 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
       for (const index of proxy.runIndices) { selected[index] = 0; culled = true; }
     }
     const bounds = this.project ? scenePaintNodeBounds(scene, colorBatchingEnabled, blackDarkenSourceOverEnabled).runs : null;
-    if (bounds) for (let index = 0; index < runs.length; index++) {
-      const kind = runs[index].kind;
-      // Vector layers already account for their active LOD's coverage. Only
-      // the image/gradient slots lack that culling; leave vector choices alone.
-      if (kind !== "raster" && kind !== "gradient-fill" && kind !== "gradient-stroke") continue;
+    if (bounds) for (const index of unculledPaintIndices(runs)) {
       const offset = index * 4;
       const rect = pdfCompositeScissorRect({ minX: bounds[offset], minY: bounds[offset + 1],
         maxX: bounds[offset + 2], maxY: bounds[offset + 3] }, this.project,
@@ -1216,7 +1280,7 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
     // Concurrent surface batches must keep distinct pass meshes until they
     // render. Stable frame slots also retain Three's per-object bindings.
     this.passUses = 0;
-    let changed = false;
+    let changed = false, reordered = false;
     const present = new Set<THREE.Object3D>();
     for (const root of roots) root.traverse(object => {
       if (!(object instanceof THREE.Mesh) || (!object.userData.heprDrawRun && !object.userData.heprPageBackground)) return;
@@ -1224,14 +1288,18 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
       const existing = this.proxies.get(object);
       // Text batches gain coarse-ID origins when text LOD selects into them.
       // A new array invalidates the cached subsets that compare it.
-      if (existing) { existing.origins = object.userData.heprCanonicalOrigins as Uint32Array | undefined; return; }
+      if (existing) {
+        existing.origins = object.userData.heprCanonicalOrigins as Uint32Array | undefined;
+        if (existing.renderOrder !== object.renderOrder) { existing.renderOrder = object.renderOrder; reordered = true; }
+        return;
+      }
       const source = object as CompositorMesh;
       const entry: ProxyEntry = { source, meshes: [], run: object.userData.heprDrawRun as VectorDrawRun | undefined,
         runIndices: object.userData.heprDrawRunIndices as readonly number[] | undefined,
         attribute: object.userData.heprInstanceAttribute,
         ranges: object.userData.heprDrawRanges as ProxyEntry["ranges"],
         origins: object.userData.heprCanonicalOrigins as Uint32Array | undefined,
-        partialGeometries: [], frame: 0, uses: 0 };
+        partialGeometries: [], frame: 0, uses: 0, renderOrder: object.renderOrder };
       this.proxies.set(object, entry);
       if (entry.run) changed = true;
     });
@@ -1241,6 +1309,7 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
       // Nothing is queued yet, so no pending batch still draws what this frees.
       this.disposePartial(entry);
     }
+    if (reordered) this.renderOrderRevision++;
     if (changed) {
       this.proxyRevision++;
       this.proxyLookups = new WeakMap(); this.singleProxyLookups = new WeakMap();
@@ -1257,32 +1326,53 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
       for (const runs of this.runsByKind.values()) runs.sort((a, b) => a.first - b.first);
     }
   }
+  /**
+   * Whether a cached selection was made from these runs. A sealed list is
+   * recognised by identity. When the batches change, every span's lookup is
+   * rebuilt with new sealed lists for the same runs; a list that matches run
+   * by run replaces the remembered one, so later frames skip the comparison.
+   */
+  private selectedFromRuns(selection: PartialGeometrySelection, runs: readonly VectorDrawRun[]): boolean {
+    if (selection.sealedRuns === runs) return true;
+    const saved = selection.runs;
+    if (saved.length !== runs.length) return false;
+    for (let index = 0; index < runs.length; index++) {
+      if (runs[index].first !== saved[index].first || runs[index].count !== saved[index].count) return false;
+    }
+    if (this.sealedProxyRuns.has(runs)) selection.sealedRuns = runs;
+    return true;
+  }
   private geometryForRuns(proxy: ProxyEntry, runs: readonly VectorDrawRun[], use: number): THREE.BufferGeometry {
     const geometry = proxy.source.geometry;
     if (!proxy.attribute || !proxy.run) return geometry;
     const capacity = (geometry as THREE.InstancedBufferGeometry).instanceCount;
-    const sourceAttributes = Object.entries(geometry.attributes);
     const previousSelection = proxy.partialSelections?.[use];
     let partial = proxy.partialGeometries[use];
     const previousGeometry = proxy.selectionGeometries?.[use] ?? partial;
-    if (previousGeometry && previousSelection && previousSelection.source === geometry && previousSelection.count === capacity &&
-      previousSelection.index === geometry.index && previousSelection.origins === proxy.origins &&
-      previousSelection.runs.length === runs.length && runs.every((run, index) =>
-        run.first === previousSelection.runs[index].first && run.count === previousSelection.runs[index].count) &&
-      previousSelection.attributes.length === sourceAttributes.length && previousSelection.attributes.every(saved =>
-        geometry.getAttribute(saved.name) === saved.attribute &&
-        (!(saved.attribute instanceof THREE.InstancedBufferAttribute) || saved.attribute.version === saved.version))) {
-      const profile = getThreeRenderPerformance();
-      if (previousGeometry === partial) {
+    if (previousGeometry && previousSelection && previousSelection.source === geometry &&
+      this.selectedFromRuns(previousSelection, runs)) {
+      // Whether the runs cover the whole mesh depends only on them and the
+      // proxy's own ranges, so a whole mesh stays whole whatever its instance
+      // data does. Only a copied subset depends on that data.
+      if (previousGeometry === geometry) {
+        getThreeRenderPerformance()?.add("three.cachedGeometrySelections");
+        return geometry;
+      }
+      if (previousSelection.count === capacity && previousSelection.index === geometry.index &&
+        previousSelection.origins === proxy.origins && unchangedAttributes(geometry, previousSelection.attributes)) {
+        const profile = getThreeRenderPerformance();
         profile?.add("three.partialInstances", partial!.instanceCount);
         profile?.add("three.cachedSubsets");
-      } else profile?.add("three.cachedGeometrySelections");
-      return previousGeometry;
+        return previousGeometry;
+      }
     }
+    const sourceAttributes = Object.entries(geometry.attributes);
+    getThreeRenderPerformance()?.add("three.geometrySelections");
     const rememberSelection = (selected: THREE.BufferGeometry): void => {
       (proxy.selectionGeometries ??= [])[use] = selected;
       (proxy.partialSelections ??= [])[use] = { source: geometry, count: capacity,
         runs: runs.map(({ first, count }) => ({ first, count })),
+        ...(this.sealedProxyRuns.has(runs) ? { sealedRuns: runs } : {}),
         attributes: sourceAttributes.map(([name, attribute]) => ({ name, attribute,
           version: attribute instanceof THREE.InstancedBufferAttribute ? attribute.version : 0 })),
         index: geometry.index, origins: proxy.origins };

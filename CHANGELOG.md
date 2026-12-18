@@ -6,6 +6,45 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Changed
+
+- Draw consecutive images in the Three.js WebGL integration with native
+  WebGL's multi-texture batches. Whole images that paint one after another
+  share one draw of up to 14 textures (13 with shared page transforms) and 512
+  images, each keeping its own clip, opacity and paint position. In the
+  1023-page ISO 32000-2 sponsored edition's overview, 260 image draws become 43.
+  Batches never cross a vector paint, blend mode or compositor span. Refined
+  pixels update their batch in place. Monochrome, compressed, tiled, repeated
+  and blended images still draw on their own, and WebGPU keeps one draw per
+  image. If the batch shader cannot be prepared, a warning is logged and the
+  original image draws remain.
+- Spend less CPU per composited Three.js frame. The compositor reuses cached
+  draw selections for recorded paint spans without re-checking every run, or
+  the instance data of a batch it draws whole, and keeps doing so after the set
+  of batches changes, for example when image batches are rebuilt; before, every
+  later frame compared each span's runs again. It skips empty batches, such as
+  exact text that coarse text replaces, before selecting from them; these made
+  other spans recompute their selections every frame, which the new
+  `three.geometrySelections` counter reports. Only image and gradient paints
+  are tested against the view each frame, and WebGL batches draw without being
+  added to and removed from a scene. Programs that share the clip store or page
+  tables keep those textures on the same units, so switching programs rebinds
+  fewer textures.
+- Stop composited Three.js documents from stalling while panning past page
+  edges. The compositor rebuilt its paint plan, and every span's batch lookup
+  with it, whenever an image or gradient left the view or a batch emptied; on
+  the ISO 32000-2 overview this cost 16–31 ms frames. It now keeps the plan
+  while the plan still holds every paint that draws. The extra paints are off
+  screen or in empty batches, so the output is unchanged. The plan is rebuilt
+  when a paint it lacks comes into view, or once more than half of its paints
+  draw nothing. Native renderers keep rebuilding on every change, because their
+  draw plans only cover the paints they selected.
+- Plan image resolution without allocating on every frame. Both renderers
+  replan every image's display size each frame; unchanged sizes now return the
+  previous plan directly instead of building a key from every image. Three.js
+  also stops building a resource record for every image on each frame; it
+  reads an image's resident size only when that image's plan changes.
+
 ### Fixed
 
 - Open PDFs with embedded TrueType subsets whose format 4 `cmap` subtable

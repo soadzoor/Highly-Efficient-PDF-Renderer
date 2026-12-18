@@ -10,7 +10,7 @@ try {
   const { VectorOrderedBatches } = await import("../src/vectorOrderedBatches.ts");
   const { OrderedTextLodSelection } = await import("../src/orderedTextLod.ts");
   const { normalizeScenePaintGraph, planScenePaintPasses, scenePaintSpanSegments, scenePaintNodeBounds } = await import("../src/scenePaintGraph.ts");
-  const { compositeScenePaintGraph } = await import("../src/scenePaintCompositor.ts");
+  const { compositeScenePaintGraph, isSealedPaintSpan } = await import("../src/scenePaintCompositor.ts");
   const { ScenePaintVisibility } = await import("../src/scenePaintVisibility.ts");
   const { buildCanonicalRunLookup, submitPaintSpan } = await import("../src/scenePaintSpanDraws.ts");
 
@@ -77,11 +77,18 @@ try {
   assert.equal(plan.scheduledRuns[0], 1);
 
   const lookup = buildCanonicalRunLookup(scene);
-  const spans = [];
+  const spans = [], handed = [];
   const adapter = { acquire: () => ({}), release() {}, clear() {}, copy() {}, pass() {},
-    draw: runs => spans.push(runs.map(run => ({ ...run }))) };
+    draw: runs => { handed.push(runs); spans.push(runs.map(run => ({ ...run }))); } };
   compositeScenePaintGraph(scene, adapter, {}, () => true, null);
   assert(spans.length >= 4, "groups and a blend paint must split the document into several spans");
+  // Adapters cache by span identity, so a handed-out span never changes.
+  for (const runs of handed) {
+    assert(isSealedPaintSpan(runs) && Object.isFrozen(runs) && runs.every(run => Object.isFrozen(run)));
+    assert(runs.every(run => !scene.drawRuns.includes(run)), "spans hold copies, never the scene's own runs");
+  }
+  assert(!isSealedPaintSpan([...handed[0]]), "only the graph walk seals a span");
+  assert(scene.drawRuns.every(run => !Object.isFrozen(run)));
 
   const submitted = [];
   let fallbacks = 0;

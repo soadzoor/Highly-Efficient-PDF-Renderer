@@ -1498,6 +1498,21 @@ instances, and `rasterTextureBatchInstances` counts those using texture batches.
 Atlas storage retains independent mip chains and reuses them during camera
 motion. Images fall back to individual draws if batch resources are unavailable.
 
+The Three.js WebGL integration uses the same texture batches for whole images
+that paint consecutively in the shared paint plan: up to fourteen textures
+(thirteen with shared page transforms) and 512 images per draw, each with its
+own clip root. A batch is an ordinary Three mesh at its first image's paint
+position and never crosses a compositor span, a vector paint or a blend mode.
+Small batches use programs with one, two, four or eight samplers, so they do not
+bind unused texture units. Monochrome, compressed, tiled, repeated and blended
+images draw on their own, and WebGPU keeps one draw per image. Refined pixels at
+an unchanged position update the batch's texture in place; layer visibility,
+residency, replanning and other replacements rebuild the batches on the next
+frame. `three.rasterDraws` counts image draws after batching,
+`three.rasterTextureBatchesCreated` counts batches built in a frame and
+`three.rasterTextureBatchRebuild` times their construction. If a batch shader
+cannot be prepared, a warning is logged and the original image draws remain.
+
 Native WebGL also bounds ordinary fill quads by each instance's clip-chain
 bounds in the orthographic view. The original path coverage, cell-index origin,
 clip tests, masks and paint order remain intact. With `geometryDiagnostics: true`,
@@ -1685,9 +1700,16 @@ do not sum parent and child durations.
 `three.cachedPaintPlans` counts frames that replay a stable compositor plan;
 `three.paintPlanBuilds` counts frames that rebuild it. Visibility revisions,
 paint selection, proxy replacement, surface size and fold eligibility invalidate
-the plan. Projected rectangles and computed mask vectors still update every
-frame. `three.cachedProxyLookups` and `three.cachedGeometrySelections` count
-reused draw lookups and complete geometry selections.
+the plan. In Three.js, a selection that only drops paints keeps the plan while
+the plan still holds every selected paint and at most half of its paints have
+dropped out. The compositor skips empty batches, and an image or gradient that
+the selection dropped reaches no pixel of the surface, so panning past page
+edges no longer rebuilds the plan. Native WebGL and WebGPU rebuild on any
+selection change. Projected rectangles and computed mask vectors still update
+every frame. `three.cachedProxyLookups` and `three.cachedGeometrySelections` count
+reused draw lookups and complete geometry selections. `three.geometrySelections`
+counts selections computed again; while panning or redrawing an unchanged view
+it should stay near zero.
 
 Native WebGL and WebGPU also replay stable paint plans. Their `cachedPaintPlans`,
 `paintPlanBuilds` and `paintPlanOperations` counters describe this reuse. Canonical

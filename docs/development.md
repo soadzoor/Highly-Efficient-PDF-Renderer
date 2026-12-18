@@ -343,6 +343,43 @@ fallback. Three also exercises MapControls panning, perspective tilt, lazy
 Off-to-Auto material replacement and temporary text colors. Browser FPS and
 visual checks remain manual.
 
+Three.js WebGL image texture batches (`threeRasterTextureBatches.ts`) reuse the
+native batch shader with constants for whole-image quads and split images as
+native `queueRaster` does. They follow the shared `ThreeVectorDrawPlan` order,
+stop at compositor segments and are not built when a plan visits segments out of
+order. Batch meshes publish `heprDrawRanges` and an `aRasterIndex` instance
+stream, so the paint compositor can draw any subset of a batch. Scene paint plans
+freeze the span arrays they replay; the Three compositor reuses a sealed span's
+proxies and geometry selections by identity, and a render-order change
+invalidates them. A changed set of batches rebuilds every lookup with new sealed
+lists; a selection whose runs still match adopts the new list, so the comparison
+runs once rather than on every later frame. Whether runs cover a mesh whole depends only on the runs and
+the mesh's fixed `heprDrawRanges`, so a whole selection skips the attribute and
+version checks that copied subsets still need; ranges must therefore be
+replaced with the mesh, never edited in place. Empty batches are skipped before
+selection so that spans sharing one keep their stand-in slots. An adapter whose
+`draw` and `drawFolded` accept a paint the selection dropped, and paint nothing
+for it, sets `drawsDroppedPaints`. `ScenePaintPlan` then keeps a plan while the
+plan holds every selected paint and no more than half of its paints are dropped
+(`selectionServes`). Only the Three compositor sets it: native `submitPaintSpan`
+falls back to per-run draws when a span holds an unscheduled run. The
+`three-scene-paint-plan` test covers reuse, regrowth, the half-dropped limit and
+native adapters. Programs that sample the vector clip store or page tables
+declare those samplers first in their vertex shader (`threeSharedSamplers.ts`).
+Three assigns texture units in each program's active-uniform order, which ANGLE
+reports in declaration order with vertex uniforms first, so the shared textures
+keep their units across program switches. Drivers with another order lose only
+that saving. The `three-raster-texture-batches`, `three-shared-samplers`,
+`three-compositor-subsets` and `composite-span-batching` tests cover these paths;
+driver shader compilation, pixel comparison and FPS remain manual browser checks.
+
+`RasterResolutionPlanner.plan` returns its previous plan while each image's
+display size, the texture limit, the byte budget and the compression format are
+unchanged. Panning then neither allocates nor builds the cache key. A new source
+list and `invalidate` clear the remembered plan. The Three raster layer passes
+`nextChange` live per-image resource views, which read byte counts only for
+images whose plan changes. The `raster-resolution` test covers reuse.
+
 Text LOD's 0.5/0.75 ink-height thresholds use CSS pixels on high-DPI canvases;
 the GPU still renders at full backing resolution. Native rendering uses the
 canvas backing-to-client size ratio, and Three uses the host renderer's pixel

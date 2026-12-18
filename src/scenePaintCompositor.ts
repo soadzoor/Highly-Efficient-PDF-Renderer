@@ -48,11 +48,21 @@ export interface ScenePaintCompositorAdapter<Surface> {
    * one pass instead of copying the backdrop out and reading it back.
    */
   readonly blendsPasses?: boolean;
+  /**
+   * Whether `draw` and `drawFolded` accept a paint the frame's selection
+   * dropped and paint nothing on screen for it. A recorded paint plan then
+   * stays in use while it still holds every selected paint (see
+   * `ScenePaintPlan`), rather than being rebuilt whenever the selection shrinks.
+   */
+  readonly drawsDroppedPaints?: boolean;
   acquire(): Surface;
   release(surface: Surface): void;
   clear(surface: Surface, color?: readonly [number, number, number, number], bounds?: Bounds): void;
   copy(source: Surface, destination: Surface, bounds?: Bounds): void;
-  /** Draws a span of runs in the given order, as one batch, over the destination's contents. */
+  /**
+   * Draws a span of runs in the given order, as one batch, over the destination's contents.
+   * Spans from the graph walk are sealed (see `isSealedPaintSpan`).
+   */
   draw(runs: readonly VectorDrawRun[], destination: Surface, shapeOnly: boolean): void;
   pass(operation: PdfCompositeOperation<Surface>, destination: Surface): void;
   /**
@@ -80,6 +90,23 @@ export interface ScenePaintCompositorAdapter<Surface> {
    */
   drawFolded?(run: VectorDrawRun, destination: Surface, opacity: number, mask: Surface | undefined,
     content?: ScenePaintMask, maskRun?: VectorDrawRun): void;
+}
+
+const sealedSpans = new WeakSet<readonly VectorDrawRun[]>();
+
+/**
+ * A span handed out by the graph walk: neither the array nor its runs (copies
+ * the walk made) ever change, so an adapter may cache work by its identity. A
+ * recorded paint plan replays the same arrays on every frame it is reused.
+ */
+export function isSealedPaintSpan(runs: readonly VectorDrawRun[]): boolean {
+  return sealedSpans.has(runs);
+}
+
+function sealPaintSpan(runs: VectorDrawRun[]): readonly VectorDrawRun[] {
+  for (const run of runs) Object.freeze(run);
+  sealedSpans.add(Object.freeze(runs));
+  return runs;
 }
 
 interface CompositeDiagnostics {
@@ -221,7 +248,8 @@ export function compositeScenePaintGraph<Surface>(scene: VectorScene, adapter: S
   // into a coverage channel that nothing but an enclosing knockout ever samples.
   // Documents without knockout therefore render every span once instead of
   // twice, and leave the binding unset rather than fetching a viewport of zeroes.
-  const draw = (runs: readonly VectorDrawRun[], needsShape: boolean, bounds?: Bounds): PaintResult<Surface> => {
+  const draw = (span: VectorDrawRun[], needsShape: boolean, bounds?: Bounds): PaintResult<Surface> => {
+    const runs = sealPaintSpan(span);
     const color = blank(bounds);
     adapter.draw(runs, color, false);
     if (!needsShape) return { color, shape: null };
@@ -345,7 +373,7 @@ export function compositeScenePaintGraph<Surface>(scene: VectorScene, adapter: S
     let span: VectorDrawRun[] = [];
     const flushSpan = (): void => {
       if (span.length === 0) return;
-      const runs = span;
+      const runs = sealPaintSpan(span);
       span = [];
       adapter.draw(runs, current, false);
     };

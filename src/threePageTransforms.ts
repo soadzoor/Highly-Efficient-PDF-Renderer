@@ -1,3 +1,4 @@
+import { pinThreeSharedSamplers } from "./threeSharedSamplers";
 import * as THREE from "three";
 import type { PrimitiveKind } from "./scenePrimitives";
 import type { Bounds, VectorScene } from "./pdfVectorExtractor";
@@ -195,9 +196,8 @@ export function bindRawPageTransform(material: THREE.Material, binding?: ThreePa
     : binding.page === undefined ? "int(aPageIndex)" : "uPageIndex";
   const declaration = "uniform mat4 uLocalToClip;";
   if (!material.vertexShader.includes(declaration)) throw new Error("Page shader has no document projection.");
+  // The page tables are declared with the shared samplers; see pinThreeSharedSamplers.
   const code = `uniform mat4 uDocumentToClip;
-    uniform highp sampler2D uPageMatrices;
-    uniform highp sampler2D uPageParameters;
     ${binding.owners ? "uniform highp sampler2D uPageOwners; uniform int uPageOwnerWidth;"
       : binding.page === undefined ? "in float aPageIndex;" : "uniform int uPageIndex;"}
     int heprPageIndex();
@@ -216,6 +216,7 @@ export function bindRawPageTransform(material: THREE.Material, binding?: ThreePa
       heprPageMain();
       if (texelFetch(uPageParameters, ivec2(0,heprPageIndex()),0).g < 0.5) gl_Position = vec4(2.0,2.0,2.0,1.0);
     }`;
+  material.vertexShader = pinThreeSharedSamplers(material.vertexShader, ["uPageMatrices", "uPageParameters"]);
   material.uniforms.uDocumentToClip = material.uniforms.uLocalToClip;
   material.uniforms.uPageMatrices = { value: binding.table.matrices };
   material.uniforms.uPageParameters = { value: binding.table.parameters };

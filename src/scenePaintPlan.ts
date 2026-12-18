@@ -53,7 +53,8 @@ export class ScenePaintPlan {
       this.revision === revision && this.structure === structure && this.width === width && this.height === height &&
       this.blendsPasses === adapter.blendsPasses && this.colorBatchingEnabled === colorBatchingEnabled &&
       this.blackDarkenSourceOverEnabled === blackDarkenSourceOverEnabled &&
-      sameSelection(this.selected, selected) && this.plan.capabilities.every(capability =>
+      selectionServes(this.selected, selected, adapter.drawsDroppedPaints === true, scene.drawRuns?.length ?? 0) &&
+      this.plan.capabilities.every(capability =>
         (capability.maskRun ? adapter.canFoldMaskPaint?.(capability.run, capability.maskRun) : adapter.canFold?.(capability.run)) ===
           capability.accepted);
     this.reused = !!compatible;
@@ -84,6 +85,34 @@ function sameSelection(previous: Uint8Array | null, selected: Uint8Array | null)
   if (previous.length !== selected.length) return false;
   for (let index = 0; index < selected.length; index++) if (selected[index] !== previous[index]) return false;
   return true;
+}
+
+/**
+ * Whether a plan recorded for the `planned` selection serves a frame that
+ * selected `selected`; null selects every paint. Most adapters need the same
+ * selection, because their draw plans only cover the paints they selected.
+ * An adapter that draws nothing for a dropped paint (`drawsDroppedPaints`)
+ * keeps the plan while it still holds every selected paint. A dropped paint
+ * lies outside the view or in an empty batch, so keeping it changes no pixel,
+ * and panning only replans when a paint the plan lacks comes into view, not
+ * each time one leaves. Once more than half of the planned paints draw
+ * nothing, the plan is rebuilt, so that a view of a few pages stops carrying
+ * the groups of all the others.
+ */
+function selectionServes(planned: Uint8Array | null, selected: Uint8Array | null, dropped: boolean,
+  total: number): boolean {
+  if (!dropped || (planned && planned.length !== total) || (selected && selected.length !== total)) {
+    return sameSelection(planned, selected);
+  }
+  if (!selected && !planned) return true;
+  let plannedCount = 0, selectedCount = 0;
+  for (let index = 0; index < total; index++) {
+    const held = !planned || planned[index] !== 0, drawn = !selected || selected[index] !== 0;
+    if (drawn && !held) return false;
+    if (held) plannedCount++;
+    if (drawn) selectedCount++;
+  }
+  return (plannedCount - selectedCount) * 2 <= plannedCount;
 }
 
 function recordPlan<Surface>(scene: VectorScene, adapter: ScenePaintCompositorAdapter<Surface>,
