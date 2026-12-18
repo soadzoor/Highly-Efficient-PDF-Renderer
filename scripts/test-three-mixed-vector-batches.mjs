@@ -58,7 +58,8 @@ try {
     const common = { drawPlan: plan, vectorOverride: [0, 0, 0, 0], ...extra };
     const fill = new ThreeMaterialFillLayer(scene, common);
     const stroke = new ThreeMaterialStrokeLayer(scene, { ...common, strokeCurveEnabled: true });
-    const mixed = new ThreeMixedVectorLayer({ fill, stroke, materialBackend: extra.materialBackend ?? "webgl", webGpu });
+    const mixed = new ThreeMixedVectorLayer({ fill, stroke, materialBackend: extra.materialBackend ?? "webgl", webGpu,
+      onPrepared: extra.onPrepared });
     const roots = [fill.mesh, stroke.mesh, mixed.group];
     const refresh = () => { mixed.restore(); fill.setVisible(true); stroke.setVisible(true);
       fill.updateFrame(view, viewport); stroke.updateFrame(view, viewport); };
@@ -302,6 +303,50 @@ try {
       assert.equal(activeSources(fallback).length, 8, `${failure} falls back to ordinary source geometry`);
       assert.equal(warnings.length, 1); assert.equal(bad.live.size, 0, "all optional probe resources are freed");
     } finally { console.warn = originalWarn; fallback.dispose(); }
+  }
+
+  // Later layers with the same shaders, such as other pages, reuse a probe that linked on this context.
+  {
+    const first = layers(sceneOf()), second = layers(sceneOf()), shared = mockGl(undefined, { vertex: 11, fragment: 3, combined: 14 });
+    first.mixed.update(first.roots, { getContext: () => shared }, camera);
+    const links = shared.links;
+    assert.equal(second.mixed.group.children.length, 0);
+    second.mixed.update(second.roots, { getContext: () => shared }, camera);
+    assert.equal(second.mixed.group.visible, true, "an identically shaded layer mixes at once");
+    assert.equal(shared.links, links, "an identical shader is not probed again on the same context");
+    first.dispose(); second.dispose();
+  }
+
+  // With parallel compilation, neither the probe nor Three's program link stalls a frame.
+  {
+    let prepared = 0, compiles = 0, finishCompile;
+    const parallel = layers(sceneOf(), { onPrepared: () => prepared++ });
+    const parallelGl = Object.assign(mockGl(undefined, { vertex: 11, fragment: 3, combined: 14 }), {
+      complete: false, getExtension: name => name === "KHR_parallel_shader_compile" ? { COMPLETION_STATUS_KHR: 0x91b1 } : null });
+    const linkStatus = parallelGl.getProgramParameter;
+    parallelGl.getProgramParameter = (program, key) => key === 0x91b1 ? parallelGl.complete : linkStatus(program, key);
+    const asyncHost = { getContext: () => parallelGl, compileAsync(scene) {
+      compiles++; assert(scene.children.length > 0, "the mixed program compiles through stand-ins");
+      return new Promise(resolve => { finishCompile = resolve; });
+    } };
+    parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, false, "ordinary draws continue while the probe links");
+    assert.equal(activeSources(parallel).length, 8);
+    parallelGl.complete = true;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(compiles, 1, "Three's program compiles asynchronously once the probe links");
+    assert.equal(parallelGl.live.size, 0, "the linked probe program is released");
+    parallel.refresh(); parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, false, "ordinary draws continue until Three's program is ready");
+    assert.equal(prepared, 0);
+    finishCompile();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(prepared, 1, "the host is asked for a frame once both links are ready");
+    parallel.refresh(); parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, true);
+    assert.equal(activeSources(parallel).length, 0, "the mixed draw then replaces the ordinary ones");
+    assert.equal(compiles, 1);
+    parallel.dispose();
   }
 
   const gpu = layers(sceneOf(), { materialBackend: "webgpu", webGpu });

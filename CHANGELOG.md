@@ -111,6 +111,24 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   string the same length, so the table-count check rejects it. Three.js fill
   culling uploads instance indices only when the visible list changes, so its
   test now culls one of two squares instead of keeping a lone visible one.
+- Scroll Three.js page layouts, such as the default Reader, smoothly in
+  documents that need paint compositing. These documents cannot share a page
+  batch, so every page view prepared and drew its own frame, even far outside
+  the view. In the 1023-page ISO 32000-2 sponsored edition, scrolling Reader
+  took about 2,200 draws and 140 ms of CPU per frame. A page view now skips its
+  frame and leaves the host scene when its page, its paint bounds and its
+  coarse text all lie outside the view by more than 2 pixels. It keeps its
+  pipeline, compositor and textures, and raster memory planning still covers
+  it. That Reader view now takes 5 draws and about 6–7 ms of CPU per frame,
+  measured in headless Chrome on WSL's D3D12 path. Content that a page view
+  attaches during Three's render follows the page in that same frame, also
+  when the page moved while out of view. Before, a page's first frame could
+  use stale positions.
+- Stop stalling Three.js WebGL when the first page view with mixed fill and
+  stroke batches appears. Each view linked a probe of the mixed shader
+  synchronously. The probe now runs once per WebGL context and shader source.
+  Where `KHR_parallel_shader_compile` is available, it runs without blocking.
+  Ordinary draws continue until the probe and Three's own compilation finish.
 
 ## [0.2.6] - 2026-12-17
 

@@ -68,7 +68,7 @@ import {
   type TextSearchMatch
 } from "./textSearch";
 import type { ThreeTriangleStrokeLayer } from "./threeTriangleStrokeLayer";
-import { getOrBuildTextLod, type TextLodMode, type TextLodStats } from "./textLodCore";
+import { getCachedTextLod, getOrBuildTextLod, type TextLodMode, type TextLodStats } from "./textLodCore";
 import type { VectorStrokeLodRuntimeReservation } from "./vectorStrokeLodCore";
 import {
   shouldUseVectorStrokeLod,
@@ -126,6 +126,8 @@ export interface AnnotationPickOptions extends Omit<PrimitivePickOptions, "kinds
 }
 
 const DEFAULT_FIT_PADDING_PIXELS = 64;
+/** Screen pixels around an independent page view's bounds that still count as reaching the view. */
+const VIEW_CULLING_MARGIN_PIXELS = 2;
 const DEFAULT_INITIAL_LONG_SIDE = 2048;
 const DEFAULT_MIN_CANVAS_DIMENSION = 256;
 const DEFAULT_MAX_CANVAS_DIMENSION = 4096;
@@ -377,6 +379,10 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   private pageBatchFringesApproximated = false;
   /** Page views are all in the loaded layout, so the document draws itself. */
   private pageDocumentMode = false;
+  /** Data-space page, paint and coarse text bounds for view culling, and the scene and text LOD they describe. */
+  private viewCullingBounds: { scene: VectorScene; textLod: unknown; bounds: Bounds | null } | null = null;
+  /** This page view's data-to-clip transform for the frame, shared by view culling and raster memory planning. */
+  private readonly viewClipMatrix = new THREE.Matrix4();
   /** Colors changed after page preparation reach only the page views. */
   private pageColorsDiverged = false;
   private readonly pageOverlayObjects: HeprThreePdfObject[] = [];
@@ -788,6 +794,57 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     return true;
   }
 
+  /** This frame's data-to-clip transform; the page's own world matrix must be current. */
+  private updateViewClipMatrix(worldToClip: THREE.Matrix4): THREE.Matrix4 {
+    return this.viewClipMatrix.multiplyMatrices(worldToClip, this.matrixWorld).multiply(this.dataToLocalMatrix);
+  }
+
+  /**
+   * Whether this independent page view may reach the view: some of its page,
+   * paint or coarse text, plus antialiasing, is not wholly beyond one side of
+   * the frustum. Conservative; unbounded or unprojectable pages always reach it.
+   * `dataToClip` is this frame's {@link updateViewClipMatrix} result.
+   */
+  private mayReachView(dataToClip: ArrayLike<number>, viewport: ViewportPixels): boolean {
+    const scene = this.sceneData, textLod = getCachedTextLod(scene);
+    let cached = this.viewCullingBounds;
+    if (cached?.scene !== scene || cached.textLod !== textLod) {
+      cached = this.viewCullingBounds = { scene, textLod, bounds: pageViewCullingBounds(scene, this.sceneBounds, textLod) };
+    }
+    const bounds = cached.bounds;
+    if (!bounds) return true;
+    const m = dataToClip;
+    // Expanding each side plane by a few pixels keeps antialiased edges.
+    const marginX = 1 + VIEW_CULLING_MARGIN_PIXELS * 2 / Math.max(1, viewport.width);
+    const marginY = 1 + VIEW_CULLING_MARGIN_PIXELS * 2 / Math.max(1, viewport.height);
+    let left = 0, right = 0, bottom = 0, top = 0;
+    for (let corner = 0; corner < 4; corner++) {
+      const x = corner & 1 ? bounds.maxX : bounds.minX, y = corner & 2 ? bounds.maxY : bounds.minY;
+      const cx = m[0] * x + m[4] * y + m[12], cy = m[1] * x + m[5] * y + m[13], w = m[3] * x + m[7] * y + m[15];
+      if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(w)) return true;
+      // Clip-space side planes are linear, so these hold for corners behind the camera too.
+      if (cx < -w * marginX) left++;
+      if (cx > w * marginX) right++;
+      if (cy < -w * marginY) bottom++;
+      if (cy > w * marginY) top++;
+    }
+    return left < 4 && right < 4 && bottom < 4 && top < 4;
+  }
+
+  /**
+   * Take an independent page view outside the view out of the host scene. It
+   * keeps its materials, textures and draw plans; the next frame that reaches
+   * it prepares it again, which attaches its content as usual. Idempotent and
+   * cheap, so it is applied every frame the page stays outside.
+   */
+  private parkIndependentPage(): void {
+    this.detachThreeMaterialObjects();
+    this.showPageMesh(false);
+    if (this.paintCompositor) this.paintCompositor.mesh.visible = false;
+    // Its clip-space overlay would otherwise stay where the last frame put it.
+    if (this.primitiveHighlightLayer) this.primitiveHighlightLayer.mesh.visible = false;
+  }
+
   /**
    * A dormant page view keeps its depth rectangle out of the scene graph, so
    * three.js does not update a thousand hidden meshes every frame.
@@ -841,26 +898,46 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.pageBatch?.updateWorldMatrix(false, true);
     profile?.endSection("three.pageMatrices");
     if (this.prepareBatchedPages(renderer,camera)) return;
-    this.updateWorldMatrix(false, true);
     this.pageBatchActive = false;
     if (this.pageBatch) this.pageBatch.visible = false;
+    const viewport = readThreeRendererViewportPixels(renderer);
+    const worldToClip = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    // Culling and planning read each page's own world matrix; only pages that
+    // draw a frame refresh their descendants.
+    const projections = this.pageViews!.map(({ object }) => {
+      if (!object.visible || object.isDisposed) return null;
+      object.updateWorldMatrix(false, false);
+      return object.updateViewClipMatrix(worldToClip).elements;
+    });
+    const rasterPlanner = this.rasterMaterialLayer ?? this.pageBatch!.rasterMaterialLayer;
+    const allowances = rasterPlanner.planPageMemory(projections, viewport);
+    // Only pages that can reach the view prepare and draw a frame. Pages
+    // outside it keep their resources but leave the host scene, so a Reader
+    // column of a thousand pages costs what its few visible pages cost.
+    const pages: NonNullable<typeof this.pageViews> = [];
+    this.pageViews!.forEach((page, index) => {
+      const object = page.object, projection = projections[index];
+      if (object.parent !== this || !projection) return;
+      if (object.mayReachView(projection, viewport)) { pages.push(page); return; }
+      object.parkIndependentPage();
+      object.rasterMaterialLayer?.setMemoryAllowance(allowances[page.view.pageIndex]);
+      // A smaller allowance still releases the texture memory of pages left behind.
+      if (object.rasterMaterialLayer?.needsResolutionUpdate) object.rasterMaterialLayer.refreshResolution();
+    });
     const point = new THREE.Vector3();
-    const pages = this.pageViews!.filter(page => page.object.parent === this && page.object.visible && !page.object.isDisposed);
     pages.sort((a, b) => {
       const az = point.setFromMatrixPosition(a.object.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;
       const bz = point.setFromMatrixPosition(b.object.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;
       return az - bz || a.view.pageIndex - b.view.pageIndex;
     });
-    const viewport = readThreeRendererViewportPixels(renderer);
-    const worldToClip = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    const rasterPlanner = this.rasterMaterialLayer ?? this.pageBatch!.rasterMaterialLayer;
-    const allowances = rasterPlanner.planPageMemory(this.pageViews!.map(({ object }) =>
-      object.visible && !object.isDisposed ? worldToClip.clone().multiply(object.matrixWorld).multiply(object.dataToLocalMatrix).elements : null), viewport);
     pages.forEach(({ object, view }, index) => {
       object.ensureIndependentMaterials();
       object.rasterMaterialLayer.setMemoryAllowance(allowances[view.pageIndex]);
       object.showPageMesh(true);
       object.prepareFrameForThreeRenderer(renderer, camera);
+      // Three updated the scene's matrices before this hook; content a page
+      // attached just now, or kept while it moved off view, follows it here.
+      object.updateWorldMatrix(false, true);
       const groupOrder = HEPR_THREE_LAYER_ORDER_PAGE_DEPTH + index;
       object.traverse(child => {
         if ((child as THREE.Group).isGroup) child.renderOrder = groupOrder;
@@ -5456,6 +5533,21 @@ function normalizeBounds(bounds: { minX: number; minY: number; maxX: number; max
     maxX: Math.max(bounds.minX, bounds.maxX),
     maxY: Math.max(bounds.minY, bounds.maxY)
   };
+}
+
+/**
+ * A page view's page rectangle, paint (including paint past the page) and
+ * coarse text, in data units; null when any of them is unbounded.
+ */
+function pageViewCullingBounds(scene: VectorScene, page: Bounds, textLod: ReturnType<typeof getCachedTextLod>): Bounds | null {
+  const bounds = { minX: page.minX, minY: page.minY, maxX: page.maxX, maxY: page.maxY };
+  const include = (other: Bounds) => {
+    bounds.minX = Math.min(bounds.minX, other.minX); bounds.minY = Math.min(bounds.minY, other.minY);
+    bounds.maxX = Math.max(bounds.maxX, other.maxX); bounds.maxY = Math.max(bounds.maxY, other.maxY);
+  };
+  include(scene.bounds);
+  for (const run of textLod?.data?.runs ?? []) if (run.coarseIndex >= 0) include(run.bounds);
+  return Number.isFinite(bounds.minX + bounds.minY + bounds.maxX + bounds.maxY) ? bounds : null;
 }
 
 function resolveSceneFitBounds(scene: LoadedPdfScene["scene"]): {

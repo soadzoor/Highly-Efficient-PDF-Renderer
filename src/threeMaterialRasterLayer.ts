@@ -364,6 +364,14 @@ export class ThreeMaterialRasterLayer {
     this.memoryAllowance = bytes; this.rasterResolutionPlanner.invalidate(); this.needsResolutionUpdate = true;
   }
 
+  /**
+   * Continue resolution changes from the last frame's view without presenting
+   * one, so a layer outside the view still fits a changed memory allowance.
+   */
+  refreshResolution(): void {
+    if (this.rasterResolutionView) this.updateRasterResolution();
+  }
+
   private availableRasterBytes(): number {
     const eligible = this.rasterResolutionSources?.some(source => source.compressionEligible) ??
       this.rasterEntries.some(entry => entry.image!.source.compressionEligible);

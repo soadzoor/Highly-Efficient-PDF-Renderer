@@ -314,6 +314,7 @@ export const fastTests = [
   "three-backend-loading",
   "three-deferred-native-renderer",
   "three-page-transform-batching",
+  "three-independent-page-culling",
   "three-lazy-page-materials",
   "scene-page-views",
   "shared-page-renderer",

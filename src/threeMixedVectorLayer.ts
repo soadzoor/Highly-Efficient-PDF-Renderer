@@ -10,7 +10,7 @@ import { normalizeThreeRawShaderSource, normalizeThreeStrokeRawFragmentShaderSou
 import { pdfShapeCoverageGlsl } from "./pdfShapeCoverage";
 import { MIXED_VECTOR_VERTEX_SHADER_SOURCE, MIXED_VECTOR_FRAGMENT_SHADER_SOURCE,
   MIXED_VECTOR_VARYING_VECTORS } from "./nativeWebGlMixedVectorShaders";
-import type { ThreeShaderCompileHost } from "./threeShaderPreparation";
+import { compileThreeMaterialRoots, type ThreeShaderCompileHost } from "./threeShaderPreparation";
 import { compileThreeMixedVectorRoots } from "./threeMixedVectorPreparation";
 import { getThreeRenderPerformance } from "./threeRenderPerformance";
 import type { ThreeWebGpuMixedVectorMaterialState } from "./threeWebGpuMixedVectorMaterial";
@@ -431,6 +431,7 @@ export class ThreeMixedVectorLayer {
 
   private prepare(host: MixedHost, camera: THREE.Camera): void {
     if (this.options.materialBackend === "webgl") {
+      if (this.preparing) return;
       const gl = host.getContext?.() as WebGL2RenderingContext | null;
       if (!gl?.createShader) throw new Error("A WebGL 2 context is required to prepare mixed vector shaders.");
       const pages = !!this.options.stroke.getMixedVectorResources().pageBinding;
@@ -440,8 +441,17 @@ export class ThreeMixedVectorLayer {
           gl.getParameter(gl.MAX_VARYING_VECTORS) < MIXED_VECTOR_VARYING_VECTORS) {
         throw new Error("The context cannot bind the mixed vector shader's textures and varyings.");
       }
-      probeRawMaterial(gl, this.material as THREE.RawShaderMaterial);
-      this.ready = true;
+      const probe = probeRawMaterial(gl, this.material as THREE.RawShaderMaterial);
+      if (probe === true) { this.ready = true; return; }
+      // The ordinary meshes keep drawing while the driver links the probe and
+      // then Three's own program, so the first page needing this shader does
+      // not stall a frame on either link.
+      this.preparing = probe.then(() => compileThreeMaterialRoots(host, camera, [this.group],
+        { signal: this.preparationAbort.signal })).then(() => {
+        if (this.disposed || this.failed) return;
+        this.ready = true;
+        this.options.onPrepared?.();
+      }, error => { if (!this.disposed) this.fallback(error); });
     } else if (!this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");
       this.preparing = compileThreeMixedVectorRoots(host, camera, [this.group], this.preparationAbort.signal).then(() => {
@@ -550,10 +560,35 @@ function ancestorGroupOrder(object: THREE.Object3D): number {
   return 0;
 }
 
-/** Link an optional raw program before replacing any ordinary source mesh. */
-function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial): void {
+/** Shader sources whose probe linked on a context; the driver links them again identically. */
+const linkedProbes = new WeakMap<WebGL2RenderingContext, Set<string>>();
+const PROBE_POLL_MS = 10;
+
+/**
+ * Link an optional raw program before replacing any ordinary source mesh.
+ * Returns true when the program is known to link on this context: probed
+ * before, or probed now when the context cannot link in parallel. With
+ * KHR_parallel_shader_compile, returns a promise that settles once the link
+ * completes, without a status query that would wait for it.
+ */
+function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial): true | Promise<void> {
+  const key = `${material.vertexShader}\0${material.fragmentShader}`;
+  let linked = linkedProbes.get(gl);
+  if (linked?.has(key)) return true;
   const shaders: WebGLShader[] = [];
   let program: WebGLProgram | null = null;
+  const release = () => {
+    if (program) gl.deleteProgram(program);
+    for (const shader of shaders) gl.deleteShader(shader);
+  };
+  const verify = () => {
+    for (const shader of shaders) {
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "Mixed vector shader compilation failed.");
+    }
+    if (!gl.getProgramParameter(program!, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program!) ?? "Mixed vector shader linking failed.");
+    if (!linked) linkedProbes.set(gl, linked = new Set());
+    linked.add(key);
+  };
   try {
     for (const [kind, source] of [[gl.VERTEX_SHADER, material.vertexShader], [gl.FRAGMENT_SHADER, material.fragmentShader]] as const) {
       const shader = gl.createShader(kind);
@@ -561,15 +596,33 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
       shaders.push(shader);
       gl.shaderSource(shader, `#version 300 es\n#define HEPR_SPLIT_STROKE_STORE\n${source}`);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "Mixed vector shader compilation failed.");
     }
     program = gl.createProgram();
     if (!program) throw new Error("Unable to create optional mixed vector program.");
     for (const shader of shaders) gl.attachShader(program, shader);
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "Mixed vector shader linking failed.");
-  } finally {
-    if (program) gl.deleteProgram(program);
-    for (const shader of shaders) gl.deleteShader(shader);
+  } catch (error) {
+    release();
+    throw error;
   }
+  const parallel = gl.getExtension?.("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null | undefined;
+  if (!parallel) {
+    try { verify(); } finally { release(); }
+    return true;
+  }
+  return new Promise<void>((resolve, reject) => {
+    const poll = () => {
+      try {
+        if (gl.isContextLost?.()) throw new Error("The WebGL context was lost while preparing mixed vector shaders.");
+        if (!gl.getProgramParameter(program!, parallel.COMPLETION_STATUS_KHR)) { setTimeout(poll, PROBE_POLL_MS); return; }
+        verify();
+        release();
+        resolve();
+      } catch (error) {
+        release();
+        reject(error);
+      }
+    };
+    poll();
+  });
 }
