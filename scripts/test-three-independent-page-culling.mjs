@@ -33,6 +33,17 @@ try {
   // A Reader column: 10-unit pages, 4 units apart, centred on x = 0.
   views.forEach((view, index) => view.position.set(0, -index * 14, 0));
 
+  // Shader preparation applies the same test to the first view, instead of
+  // preparing every page of a book before it is shown.
+  const compiled = [];
+  views.forEach((view, index) => { view.compileForThreeRenderer = async () => { compiled.push(index); }; });
+  host.compileAsync = async () => {};
+  camera.position.set(0, -7, 10); camera.updateMatrixWorld(); outer.updateMatrixWorld(true);
+  await pdf.compileForThreeRenderer(host, camera);
+  assert.deepEqual(compiled, [0, 1], "shader preparation covers only the pages the first view reaches");
+  views.forEach(view => { delete view.compileForThreeRenderer; });
+  delete host.compileAsync;
+
   const prepared = [];
   views.forEach((view, index) => {
     const prepare = view.prepareFrameForThreeRenderer.bind(view);

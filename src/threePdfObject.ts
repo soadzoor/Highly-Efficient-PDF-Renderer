@@ -1,5 +1,5 @@
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
-import type { ThreeWebGpuBackend } from "./threeMaterialBackend";
+import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMaterialBackend";
 import { ThreePageTransforms } from "./threePageTransforms";
 import { updateThreePageBatchFrame } from "./threePageBatchFrame";
 import { ThreePageBatchFrameCache, type ThreePageBatchSource } from "./threePageBatchCache";
@@ -891,6 +891,28 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     else if (!shown && this.pageMesh.parent === this) this.remove(this.pageMesh);
   }
 
+  /**
+   * three.js/WebGPU projects the depth-only page rectangle with a float32
+   * model-view product into a [0, 1] depth range. That can land it in front of
+   * the paints projected by `clipFromDataMatrix` and hide the whole page.
+   * While the paints use that matrix, project the rectangle by it as well.
+   */
+  private syncPageDepthProjection(projected: boolean): void {
+    if (this.rendererType !== "webgpu") return;
+    const current = this.pageMesh.material;
+    if (projected) {
+      this.pageDepthDataFromLocal.copy(this.dataToLocalMatrix).invert();
+      // A textured page of the native texture pipeline keeps its material.
+      if (current === this.pageDepthMaterial || current.colorWrite !== false) return;
+      this.pageDepthMaterial ??= requireThreeWebGpuBackend(this.webGpu).createThreeWebGpuPageDepthMaterial({
+        clipFromData: this.clipFromDataMatrix, dataFromLocal: this.pageDepthDataFromLocal });
+      this.pageMesh.material = this.pageDepthMaterial;
+      current.dispose();
+    } else if (current === this.pageDepthMaterial) {
+      this.pageMesh.material = createInvisiblePageMaterial();
+    }
+  }
+
   private markPageAppearanceChanged(): void {
     if (this.pageOwner) this.pageOwner.pageAppearanceRevision++;
   }
@@ -1057,7 +1079,10 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   /** Texture wrapping `renderCanvas`, or `null` while using material layers. */
   renderTexture!: THREE.CanvasTexture | null;
 
-  private pageMesh!: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  private pageMesh!: THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
+  /** WebGPU page views: the depth rectangle projected like their paints. */
+  private pageDepthMaterial: THREE.Material | null = null;
+  private readonly pageDepthDataFromLocal = new THREE.Matrix4();
   private uvArray!: Float32Array;
   private uvAttribute!: THREE.BufferAttribute;
   private sceneBounds!: SceneBounds;
@@ -1859,6 +1884,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.setSearchHighlights(null); this.setTextSelectionHighlights(null);
     this.paintCompositor?.dispose(); this.paintCompositor = null;
     this.pageMesh.removeFromParent(); this.pageMesh.geometry.dispose(); this.pageMesh.material.dispose();
+    this.pageDepthMaterial?.dispose(); this.pageDepthMaterial = null;
     for (const root of this.listThreeMaterialObjects()) root.removeFromParent();
     this.rasterMaterialLayer.dispose(); this.gradientMaterialLayer.dispose(); this.fillMaterialLayer.dispose();
     this.strokeMaterialLayer?.dispose(); this.triangleStrokeLayer?.dispose();
@@ -2963,8 +2989,17 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
         await compileThreeMaterialRoots(renderer, camera, overlays, { signal });
         return;
       }
+      // Like each frame, prepare only the pages that may reach this view; the
+      // others prepare when they reach it. Preparing every page of a book here
+      // allocates all their draw plans and WebGPU bindings and waits one paint
+      // per page.
+      const viewport = readThreeRendererViewportPixels(renderer);
+      const worldToClip = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      const documentToClip = new THREE.Matrix4().multiplyMatrices(worldToClip, this.matrixWorld);
       for (const { object } of this.pageViews) {
-        if (object.parent === this && object.visible) await object.compileForThreeRenderer(renderer, camera, signal);
+        if (object.parent !== this || !object.visible || object.isDisposed) continue;
+        if (!object.mayReachView(object.updateViewClipMatrix(worldToClip, documentToClip).elements, viewport)) continue;
+        await object.compileForThreeRenderer(renderer, camera, signal);
       }
       return;
     }
@@ -3303,6 +3338,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.pageMesh.onBeforeRender = () => {};
     this.pageMesh.geometry.dispose();
     this.pageMesh.material.dispose();
+    this.pageDepthMaterial?.dispose(); this.pageDepthMaterial = null;
     this.rasterMaterialLayer?.dispose();
     this.paintCompositor?.dispose();
     this.paintCompositor = null;
@@ -3838,12 +3874,21 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       }
     }
     if (this.pageOwner && !this.pageTransforms) {
-      this.pageMesh.material.depthWrite = this.rendererConfig.pageBackground[3] >= 1;
+      this.syncPageDepthProjection(cameraDrivenMaterialPipelineEnabled);
+      const page = this.pageMesh.material;
+      const depthWrite = this.rendererConfig.pageBackground[3] >= 1;
+      const transparent = !cameraDrivenMaterialPipelineEnabled && this.rendererConfig.pageBackground[3] < 1;
       // Keep the depth-only rectangle just behind the shader-projected paints.
       // Their separately computed matrices can otherwise self-fight at a tilt.
-      this.pageMesh.material.polygonOffset = cameraDrivenMaterialPipelineEnabled;
-      this.pageMesh.material.polygonOffsetFactor = this.pageMesh.material.polygonOffsetUnits = 1;
-      this.pageMesh.material.transparent = !cameraDrivenMaterialPipelineEnabled && this.rendererConfig.pageBackground[3] < 1;
+      // WebGPU bakes these states into its pipeline; only a new version applies them.
+      if (page.depthWrite !== depthWrite || page.polygonOffset !== cameraDrivenMaterialPipelineEnabled ||
+          page.polygonOffsetFactor !== 1 || page.polygonOffsetUnits !== 1 || page.transparent !== transparent) {
+        page.depthWrite = depthWrite;
+        page.polygonOffset = cameraDrivenMaterialPipelineEnabled;
+        page.polygonOffsetFactor = page.polygonOffsetUnits = 1;
+        page.transparent = transparent;
+        page.needsUpdate = true;
+      }
       for (const root of this.listThreeMaterialObjects()) root.traverse(child => {
         if (!(child as THREE.Mesh).isMesh) return;
         const material = (child as THREE.Mesh).material;

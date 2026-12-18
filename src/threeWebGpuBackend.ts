@@ -9,5 +9,6 @@ export { createThreeWebGpuRasterStripMaterial } from "./threeWebGpuRasterStripMa
 export { createThreeWebGpuGradientFillMaterial, createThreeWebGpuGradientStrokeMaterial } from "./threeWebGpuGradientMaterial";
 export { enableThreeNodePaintFold, createThreeNodeSurfacePaintFoldMaterial } from "./threeWebGpuPaintFold";
 export { createThreeWebGpuPrimitiveHighlightMaterial } from "./threeWebGpuPrimitiveHighlightMaterial";
+export { createThreeWebGpuPageDepthMaterial } from "./threeWebGpuPageDepthMaterial";
 export { createThreeWebGpuPaintCompositorMaterials } from "./threeWebGpuPaintCompositorMaterials";
 export { createThreeWebGpuDirectPass } from "./threeWebGpuDirectPass";

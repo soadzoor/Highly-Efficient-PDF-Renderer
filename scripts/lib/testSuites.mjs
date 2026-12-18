@@ -339,6 +339,7 @@ export const fastTests = [
   "three-webgpu-paint-fold-variants",
   "three-paint-fold-variants-compositor",
   "three-webgpu-raster-strip-material",
+  "three-webgpu-page-depth-material",
   "three-webgpu-text-material",
   "three-webgpu-mixed-vector-material",
   "three-webgpu-varying-interpolation",

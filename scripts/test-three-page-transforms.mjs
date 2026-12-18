@@ -109,6 +109,17 @@ try {
         assert.equal(page.materialPipelineActive,true, `${backend}: arbitrary page transforms preserve vector material rendering`);
         assert.deepEqual(page.rasterMaterialLayer.localToClipUniform.elements,projection.elements);
         assert.deepEqual(page.strokeMaterialLayer.localToClipUniform.elements,projection.elements);
+        // Three/WebGPU's own float32 model-view projection can land the depth
+        // rectangle in front of these paints; it must use their matrix instead.
+        const depth = page.pageMesh.material;
+        assert.equal(depth.colorWrite, false);
+        assert.equal(depth.polygonOffset, true, 'the depth rectangle stays behind the page paints');
+        if (backend === 'webgpu') {
+          assert.equal(depth, page.pageDepthMaterial, 'WebGPU page views project their depth rectangle like their paints');
+          assert.deepEqual(page.clipFromDataMatrix.elements, projection.elements);
+          const roundTrip = page.dataToLocalMatrix.clone().multiply(page.pageDepthDataFromLocal);
+          assert(roundTrip.elements.every((value, index) => Math.abs(value - (index % 5 === 0 ? 1 : 0)) < 1e-9));
+        } else assert.equal(depth.isMeshBasicMaterial, true, 'WebGL keeps three.js projection for the depth rectangle');
       }
       const source = second.sceneData.endpoints;
       const x = (source[0]+source[2])/2, y=(source[1]+source[3])/2;

@@ -73,6 +73,15 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   previous plan directly instead of building a key from every image. Three.js
   also stops building a resource record for every image on each frame; it
   reads an image's resident size only when that image's plan changes.
+- Prepare only the page views that the first view can reach before showing a
+  composited document in a Three.js page layout. Shader preparation prepared
+  every page view and waited for a paint after each one. For the 1023-page ISO
+  32000-2 sponsored edition's Reader layout, Three.js WebGPU created 21,771
+  textures and 7,018 geometries before the first frame; it now creates 27 and
+  7. Loading it took 79 s instead of 42 s in headless Chrome with SwiftShader
+  WebGPU. The other pages prepare when they first come into view, as they
+  already did while scrolling. Three.js WebGL only linked shared programs per
+  page, so its load time barely changes.
 
 ### Fixed
 
@@ -134,6 +143,20 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   synchronously. The probe now runs once per WebGL context and shader source.
   Where `KHR_parallel_shader_compile` is available, it runs without blocking.
   Ordinary draws continue until the probe and Three's own compilation finish.
+- Show the pages of documents that need paint compositing in Three.js WebGPU
+  page layouts. Depending on the camera distance, whole pages stayed blank:
+  the default Reader view of the 1023-page ISO 32000-2 sponsored edition was
+  gray, and so were zoomed-in, tilted views of its later pages. 0.2.6 behaved
+  the same. Before its paints, each such page view draws a depth-only page
+  rectangle that must stay just behind them. three.js/WebGPU multiplies the
+  model-view matrix in float32 and maps depth to [0, 1], so the rectangle could
+  land in front of the paints and hide them. Far from the scene origin, that
+  error exceeded any small depth offset. WebGPU page views now project the
+  rectangle with their paints' own data-to-clip matrix, which keeps it behind
+  them at every distance and tilt tested. WebGL computes that product on the
+  CPU in float64 and keeps three.js's projection. Changes to the rectangle's
+  depth writing, polygon offset or transparency now also reach WebGPU's cached
+  pipeline. Before, only WebGL applied them.
 
 ## [0.2.6] - 2026-12-17
 
