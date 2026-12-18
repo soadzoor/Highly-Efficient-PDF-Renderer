@@ -84,8 +84,9 @@ try {
     assert.equal(bookPlan.batches.length, book.drawRuns.length, "source order alternates every paint");
     bookPlan.update(book.drawRuns, 57.77);
     // Each page's paints overlap in a chain, so only pages can share draws:
-    // one draw per page paint position in each of the one or three spans.
-    assert.equal(bookPlan.batches.length, grouped ? 48 : 16, "pages batch across the whole book within each span");
+    // one draw per page paint position in each span. The pages after the
+    // group cannot reach it, so they join the span before it: two spans, not three.
+    assert.equal(bookPlan.batches.length, grouped ? 32 : 16, "pages batch across the whole book within each span");
     assert.deepEqual(paints(bookPlan).slice().sort(), bookOriginal.slice().sort());
     const positions = new Map(paints(bookPlan).map((paint, index) => [paint, index]));
     for (let run = 1; run < bookOriginal.length; run++) {

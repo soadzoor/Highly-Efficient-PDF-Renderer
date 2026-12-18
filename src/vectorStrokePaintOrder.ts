@@ -1,5 +1,6 @@
 import type { VectorDrawRun, VectorScene } from "./pdfVectorExtractor";
-import { normalizeScenePaintGraph, scenePaintSpanSegments, type ScenePaintNode } from "./scenePaintGraph";
+import { normalizeScenePaintGraph, paintsAdmitStrokeOverview, scenePaintGraphSpanOrdered, scenePaintSpanSegments,
+  type ScenePaintNode } from "./scenePaintGraph";
 import { scenePaintRunConditions } from "./scenePaintQuery";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
 
@@ -16,11 +17,8 @@ export function strokeLodOverviewAllowed(scene: VectorScene): boolean {
   if (cached !== undefined) return cached;
   let allowed = !scene.drawRuns?.some(run => run.blendMode);
   if (allowed && sceneRequiresPaintCompositing(scene)) {
-    const visit = (nodes: readonly ScenePaintNode[]): boolean => nodes.every(node => node.kind !== "group" ||
-      (node.alpha === 1 && !node.knockout && !node.softMask &&
-        (node.blendMode === "Normal" || (node.blendMode === "Darken" && node.isolated)) && visit(node.children)));
     allowed = Boolean(scene.paintGraph && scene.drawRuns && paintGraphRunsInSourceOrder(scene) &&
-      visit(normalizeScenePaintGraph(scene)));
+      paintsAdmitStrokeOverview(scene, normalizeScenePaintGraph(scene)));
   }
   overviewEligibility.set(scene, allowed);
   return allowed;
@@ -102,7 +100,9 @@ export function strokePaintGroups(scene: VectorScene, mergeCompatibleRuns = true
   // Stored geometry must remain valid when a global tint turns black into a
   // different RGB. Keep Darken/Normal boundaries even while the renderer can
   // temporarily remove black Darken wrappers from its submission graph.
-  const spans = mergeCompatibleRuns && scene.paintGraph && paintGraphRunsInSourceOrder(scene)
+  // Runs adjacent in source order that share a span are adjacent in the graph
+  // too, even where it moved root paints ahead of a composite.
+  const spans = mergeCompatibleRuns && scene.paintGraph && scenePaintGraphSpanOrdered(scene, true, true, false)
     ? scenePaintSpanSegments(scene, true, false) : null;
   let previousRun: VectorDrawRun | undefined;
   let previousRunIndex = -1;

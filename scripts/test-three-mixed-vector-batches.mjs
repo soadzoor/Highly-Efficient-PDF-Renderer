@@ -21,6 +21,7 @@ try {
   const { composeVectorScenesInGrid } = await import("../src/pdfVectorExtractor.ts");
   const { OptionalContentController } = await import("../src/optionalContent.ts");
   const { createThreePdfObject } = await import("../src/threePdfObject.ts");
+  const { getThreePackedData } = await import("../src/threePackedDataTextures.ts");
   const webGpu = await import("../src/threeWebGpuBackend.ts");
   const view = { cameraCenterX: 5, cameraCenterY: 5, zoom: 10 }, viewport = { width: 800, height: 600 };
   const camera = new THREE.OrthographicCamera(-40, 40, 30, -30, .1, 1000);
@@ -89,8 +90,13 @@ try {
   assert.deepEqual(records(entry.mixed), Array.from({ length: 2048 }, (_, i) => [[i, i % 2 + 1, 0], [i, 0, 1]]).flat(),
     "mixed instances retain exact selected IDs, per-paint clips and interleaved source order");
   const mesh = entry.mixed.group.children[0], geometry = mesh.geometry, data = geometry.getAttribute("aVectorIndex").data;
-  assert.equal(mesh.material.uniforms.uSegmentStyleTex.value, entry.stroke.getMixedVectorResources().options.segmentStyleTexture);
-  assert.equal(mesh.material.uniforms.uFillSegmentTexA.value, entry.fill.getMixedVectorResources().options.fillSegmentTextureA);
+  const fillPack = entry.fill.getMixedVectorResources().packedData, strokePack = entry.stroke.getMixedVectorResources().packedData;
+  assert.deepEqual(getThreePackedData(mesh.material), [fillPack, strokePack], "mixed draws upload both layers' packed stores");
+  assert.equal(strokePack.store("uSegmentStyleTex"), entry.stroke.getMixedVectorResources().options.segmentStyleTexture);
+  assert.equal(fillPack.store("uFillSegmentTexA"), entry.fill.getMixedVectorResources().options.fillSegmentTextureA);
+  for (const pack of [fillPack, strokePack]) for (const [name, uniform] of Object.entries(pack.uniforms)) {
+    assert.equal(mesh.material.uniforms[name], uniform, `mixed materials borrow the layers' ${name}`);
+  }
   assert.equal(mesh.material.uniforms.uVectorClipIndex.value, -2);
   entry.mixed.setRenderingEnabled(false, true);
   assert.deepEqual(mesh.material.uniforms.uMixedVectorEnabled.value.toArray(), [1, 0]);
@@ -103,6 +109,11 @@ try {
   assert.match(mesh.material.vertexShader, /const int uFillClipBoundsEnabled = 0/);
   assert.doesNotMatch(mesh.material.vertexShader, /uniform highp sampler2D uFillSegmentTex[AB]/,
     "mixed vertices no longer bind a fill segment/index texture");
+  for (const name of ["uFillSegmentTexA", "uFillSegmentTexB"]) {
+    const read = `(${fillPack.offsetName(fillPack.placement(name).slot)},`;
+    assert(!mesh.material.vertexShader.includes(read), `mixed vertices leave packed ${name} reads to fragments`);
+    assert(mesh.material.fragmentShader.includes(read), `mixed fragments read ${name} from the packed store`);
+  }
   assert.match(mesh.material.vertexShader, /flat out ivec3 vMixedSegments/,
     "fill start/count/path addresses share one integer varying");
   assert.match(mesh.material.fragmentShader, /heprFillIndexedWinding\(vFillPathIndex/,

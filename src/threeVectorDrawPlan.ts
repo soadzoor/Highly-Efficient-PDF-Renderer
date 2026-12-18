@@ -1,7 +1,7 @@
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
-import { normalizeScenePaintGraph, scenePaintSpanSegments, type ScenePaintNode } from "./scenePaintGraph";
+import { scenePaintGraphSpanOrdered, scenePaintSpanSegments } from "./scenePaintGraph";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
-import { VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
+import { orderRunsBySpan, VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
 import { sceneStrokeRecords, strokeRecordsMatchSourceColors, type StrokeRecords } from "./strokeRecords";
 import type { TextLodBuildData } from "./textLodCore";
 import type { VectorScene } from "./pdfVectorExtractor";
@@ -41,7 +41,8 @@ export class ThreeVectorDrawPlan {
   private sourceRuns: Uint32Array;
   private textLodEnabled = false;
   private textLodData: TextLodBuildData | null = null;
-  private readonly all: readonly number[];
+  /** Canonical runs in span order: the order submissions take without a pixel scale. */
+  private all: readonly number[];
   private ordered: number[];
   private readonly positionOfRun: Int32Array;
   /** Material layers can wait for the first camera schedule before allocating batches. */
@@ -52,12 +53,12 @@ export class ThreeVectorDrawPlan {
     this.independentPageRuns = independentPageRuns;
     this.deferInitialBatches = deferInitialBatches;
     const runs = scene.drawRuns ?? [];
-    this.all = Array.from({ length: runs.length }, (_, index) => index);
+    this.segments = sceneRequiresPaintCompositing(scene) ? scenePaintSpanSegments(scene) : null;
+    this.spanOrdered = !this.segments || scenePaintGraphSpanOrdered(scene);
+    this.all = this.spanOrder();
     this.ordered = [...this.all];
     this.positionOfRun = new Int32Array(runs.length);
-    for (let index = 0; index < runs.length; index++) this.positionOfRun[index] = index;
-    this.segments = sceneRequiresPaintCompositing(scene) ? scenePaintSpanSegments(scene) : null;
-    this.spanOrdered = !this.segments || graphRunsInOrder(scene);
+    for (let position = 0; position < runs.length; position++) this.positionOfRun[this.ordered[position]] = position;
     this.strokes = sceneStrokeRecords(scene);
     this.sourceRuns = strokeSourceRuns(scene);
     this.scheduler = this.createScheduler();
@@ -158,6 +159,7 @@ export class ThreeVectorDrawPlan {
   private rebuildScheduler(): void {
     this.segments = sceneRequiresPaintCompositing(this.scene)
       ? scenePaintSpanSegments(this.scene, this.colorBatchingEnabled, this.blackDarkenSourceOverEnabled) : null;
+    this.all = this.spanOrder();
     this.scheduler = this.createScheduler();
     if (this.textLodData) this.scheduler?.includeTextLod(this.textLodData);
     this.scheduler?.setColorCommutationEnabled(this.colorCommutationEnabled);
@@ -165,6 +167,16 @@ export class ThreeVectorDrawPlan {
     // Even unchanged run order needs new meshes when effect boundaries change.
     this.version++;
     this.reschedule();
+  }
+
+  /**
+   * Source order within each span, spans in graph order. A graph that moved
+   * root paints ahead of a composite lists some in an earlier span than their
+   * source position; one that visits runs out of order keeps source order.
+   */
+  private spanOrder(): readonly number[] {
+    const canonical = Array.from({ length: this.scene.drawRuns?.length ?? 0 }, (_, index) => index);
+    return this.spanOrdered ? orderRunsBySpan(canonical, this.segments) : canonical;
   }
 
   private createScheduler(): VectorPageDrawScheduler | null {
@@ -206,24 +218,4 @@ function strokeSourceRuns(scene: VectorScene): Uint32Array {
     if (run.kind === "stroke") sourceRuns.fill(index, run.first, run.first + run.count);
   }
   return sourceRuns;
-}
-
-function graphRunsInOrder(scene: VectorScene): boolean {
-  let previous = -1;
-  const raster = new Map<number, number>();
-  scene.drawRuns?.forEach((run, index) => { if (run.kind === "raster" && run.count === 1) raster.set(run.first, index); });
-  const visit = (nodes: readonly ScenePaintNode[]): boolean => {
-    for (const node of nodes) {
-      if (node.kind === "group") {
-        if (node.softMask && !visit(node.softMask.children)) return false;
-        if (!visit(node.children)) return false;
-      } else {
-        const index = node.kind === "draw" ? node.runIndex : raster.get(node.rasterIndex);
-        if (index === undefined || index <= previous) return false;
-        previous = index;
-      }
-    }
-    return true;
-  };
-  return visit(normalizeScenePaintGraph(scene));
 }

@@ -103,16 +103,8 @@ export class VectorPageDrawScheduler {
     this.previousPaints = new Uint32Array(runs.length);
     this.selectedPaints = new Uint8Array(runs.length);
     this.allPaints = runs.length >= FULL_SCHEDULE_MIN_RUNS
-      ? Array.from({ length: runs.length }, (_, index) => index) : null;
-    let longestPage = 0;
-    for (let page = 0; page < pages; page++) {
-      const offset = page * 4, rect = scene.pageRects;
-      longestPage = Math.max(longestPage, rect[offset + 2] - rect[offset], rect[offset + 3] - rect[offset + 1]);
-    }
-    // Margins below are four pixels wide, so this is the one the largest page
-    // reaches at MIN_RESOLVED_PAGE_PIXELS. A degenerate rect keeps exact margins.
-    this.paddingLimit = longestPage > 0 && runs.length >= MIN_CLAMPED_PAINTS
-      ? 4 * longestPage / MIN_RESOLVED_PAGE_PIXELS : Infinity;
+      ? [...orderRunsBySpan(Array.from({ length: runs.length }, (_, index) => index), segments)] : null;
+    this.paddingLimit = paintOrderMarginLimit(scene);
     const box = [0, 0, 0, 0];
     const pageTree = independentPageRuns ? null : new PageTree(scene.pageRects, identityPages(pages));
     runs.forEach((run, index) => {
@@ -186,36 +178,7 @@ export class VectorPageDrawScheduler {
       this.pageBounds[offset + 2] = Math.max(this.pageBounds[offset + 2], box[2]);
       this.pageBounds[offset + 3] = Math.max(this.pageBounds[offset + 3], box[3]);
     }
-    const parents = Int32Array.from({ length: pages }, (_, index) => index);
-    const root = (index: number): number => {
-      while (parents[index] !== index) { parents[index] = parents[parents[index]]; index = parents[index]; }
-      return index;
-    };
-    if (!this.independentPages) {
-      // Pages whose padded paint extents meet, edges included, share a group.
-      // Each root is the lowest page of its group, whatever the union order.
-      const bounds = this.pageBounds, painted: number[] = [];
-      for (let page = 0; page < pages; page++) {
-        const a = page * 4;
-        if (bounds[a] <= bounds[a + 2] && bounds[a + 1] <= bounds[a + 3]) painted.push(page);
-      }
-      const tree = new PageTree(bounds, painted);
-      for (const page of painted) {
-        const a = page * 4;
-        tree.forEachOverlap(bounds[a], bounds[a + 1], bounds[a + 2], bounds[a + 3], other => {
-          if (other >= page) return;
-          const first = root(page), second = root(other);
-          parents[Math.max(first, second)] = Math.min(first, second);
-        });
-      }
-    }
-    const groups = new Set<number>();
-    for (let page = 0; page < pages; page++) {
-      const group = root(page);
-      this.components[page] = group;
-      groups.add(group);
-    }
-    this.independentGroups = groups.size;
+    this.independentGroups = groupPagesByExtent(this.pageBounds, this.components, !this.independentPages);
     // Within-page swaps depend on paint extents even when page groups stay
     // unchanged. Replan once per AA bucket, including when zooming back in.
     return true;
@@ -264,12 +227,15 @@ export class VectorPageDrawScheduler {
     return this.filtered;
   }
 
-  private schedulePaints(runs: readonly number[]): readonly number[] {
+  private schedulePaints(paints: readonly number[]): readonly number[] {
     this.compacted.length = 0;
-    if (!this.segments) { this.appendSchedule(runs); return this.compacted; }
+    if (!this.segments) { this.appendSchedule(paints); return this.compacted; }
     // Paints in different spans have a composite between them, so only paints
-    // sharing one may be reordered. Segment ids rise along the graph, so equal
-    // ids are already adjacent in this source-ordered list.
+    // sharing one may be reordered. Segment ids rise along the graph, which
+    // visits each span's paints in source order; a paint the graph moved ahead
+    // of a composite it cannot reach sits in an earlier span than source order
+    // implies, so the list is taken in span order, where equal ids are adjacent.
+    const runs = orderRunsBySpan(paints, this.segments);
     for (let first = 0; first < runs.length;) {
       const segment = this.segments[runs[first]];
       this.segmentRuns.length = 0;
@@ -404,7 +370,7 @@ export class VectorPageDrawScheduler {
  * matter, so a book with thousands of pages costs about log(pages) per query
  * in a grid, a column or any other layout, instead of a scan over every page.
  */
-class PageTree {
+export class PageTree {
   private readonly rects: ArrayLike<number>;
   private readonly order: Uint32Array;
   /** Four bounds per node, the union of every page below it. */
@@ -503,6 +469,87 @@ class PageTree {
     this.rights[node] = this.build(middle, end, centers);
     return node;
   }
+}
+
+/**
+ * The coverage margin the scheduler holds once minification reaches
+ * MIN_RESOLVED_PAGE_PIXELS, in scene units, or Infinity where it never holds
+ * one. Margins are four pixels wide, so this is the one the largest page
+ * reaches at that size; a degenerate rect keeps exact margins. A margin this
+ * wide is exact while the largest page is at least that many pixels long, and
+ * below it only lets paints commute that a fraction of a pixel separates.
+ */
+export function paintOrderMarginLimit(scene: VectorScene): number {
+  const rects = scene.pageRects ?? [], pages = rects.length / 4;
+  let longestPage = 0;
+  for (let page = 0; page < pages; page++) {
+    const offset = page * 4;
+    longestPage = Math.max(longestPage, rects[offset + 2] - rects[offset], rects[offset + 3] - rects[offset + 1]);
+  }
+  return longestPage > 0 && (scene.drawRuns?.length ?? 0) >= MIN_CLAMPED_PAINTS
+    ? 4 * longestPage / MIN_RESOLVED_PAGE_PIXELS : Infinity;
+}
+
+/**
+ * Partitions pages by paint extent, four bounds per page: with `link`, pages
+ * whose extents meet, edges included, share a group, otherwise each page is
+ * its own. Each group is named by its lowest page, whatever the union order,
+ * and a page without an extent stays alone. Returns the number of groups.
+ */
+export function groupPagesByExtent(bounds: Float64Array, components: Int32Array, link = true): number {
+  const pages = components.length;
+  const parents = Int32Array.from({ length: pages }, (_, index) => index);
+  const root = (index: number): number => {
+    while (parents[index] !== index) { parents[index] = parents[parents[index]]; index = parents[index]; }
+    return index;
+  };
+  if (link) {
+    const painted: number[] = [];
+    for (let page = 0; page < pages; page++) {
+      const a = page * 4;
+      if (bounds[a] <= bounds[a + 2] && bounds[a + 1] <= bounds[a + 3]) painted.push(page);
+    }
+    const tree = new PageTree(bounds, painted);
+    for (const page of painted) {
+      const a = page * 4;
+      tree.forEachOverlap(bounds[a], bounds[a + 1], bounds[a + 2], bounds[a + 3], other => {
+        if (other >= page) return;
+        const first = root(page), second = root(other);
+        parents[Math.max(first, second)] = Math.min(first, second);
+      });
+    }
+  }
+  const groups = new Set<number>();
+  for (let page = 0; page < pages; page++) {
+    const group = root(page);
+    components[page] = group;
+    groups.add(group);
+  }
+  return groups.size;
+}
+
+/**
+ * The run indices in compositor span order: by span id, and in their given
+ * order within a span. The list itself comes back while it is already in that
+ * order, as it is unless the graph moved a paint ahead of a composite (see
+ * normalizeScenePaintGraph).
+ */
+export function orderRunsBySpan(runs: readonly number[], segments: Uint32Array | null): readonly number[] {
+  if (!segments) return runs;
+  let ordered = true, highest = 0;
+  for (let index = 0; index < runs.length; index++) {
+    const segment = segments[runs[index]];
+    if (segment < highest) ordered = false;
+    else highest = segment;
+  }
+  if (ordered) return runs;
+  // A stable counting scatter: span ids are bounded by the graph's size.
+  const starts = new Uint32Array(highest + 2);
+  for (const run of runs) starts[segments[run] + 1]++;
+  for (let span = 1; span < starts.length; span++) starts[span] += starts[span - 1];
+  const result = new Array<number>(runs.length);
+  for (const run of runs) result[starts[segments[run]]++] = run;
+  return result;
 }
 
 function identityPages(count: number): Uint32Array {

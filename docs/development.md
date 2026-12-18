@@ -285,6 +285,24 @@ of pages schedule without a page-count limit. A bounded look-ahead pass
 also combines paints within a page when they can move across every intervening
 paint without overlap. Unknown bounds remain ordering barriers. The search has
 both a short window and a comparison budget to bound CPU work during rebuilds.
+
+A composite - a transparency group or a paint with its own blend mode - ends
+the compositor's span, and the scheduler only reorders paints within a span.
+So that a few composites scattered through a book do not split every page's
+paints into separate spans, `normalizeScenePaintGraph` moves root paints of a
+document of at least 1024 paints ahead of root composites they cannot reach.
+Each plain root paint joins the earliest span after every composite and every
+plain paint of its page group that came before it. Page groups are the
+scheduler's, padded by the margin it holds below 256-pixel pages
+(`paintOrderMarginLimit`), so the result is exact at that size and above, and
+below it only commutes paints the scheduler already lets commute. An unknown
+extent keeps everything after it in place; adjacent stroke runs with
+consecutive strokes move together, because Vector LOD may merge strokes across
+them; scenes eligible for Vector LOD overview levels keep source order, because
+those levels merge strokes across paints. Span ids still rise along the graph,
+and each span still lists its paints in source order, so batch builders and the
+scheduler take paints in span order (`orderRunsBySpan`) rather than source
+order, and `scenePaintGraphSpanOrdered` replaces the old source-order check.
 Arbitrary WebGL local-to-clip projections keep the original global order.
 The draw list is reused until visibility, LOD, or the AA scale bucket changes.
 Stroke paint ranks are computed at scene setup. When selection changes, a
@@ -369,8 +387,30 @@ declare those samplers first in their vertex shader (`threeSharedSamplers.ts`).
 Three assigns texture units in each program's active-uniform order, which ANGLE
 reports in declaration order with vertex uniforms first, so the shared textures
 keep their units across program switches. Drivers with another order lose only
-that saving. The `three-raster-texture-batches`, `three-shared-samplers`,
-`three-compositor-subsets` and `composite-span-batching` tests cover these paths;
+that saving. WebGL fill, stroke and text materials also read their RGBA float
+stores through `ThreePackedDataTextures` (`threePackedDataTextures.ts`). It
+shelf-packs one kind's stores into textures of at most
+max(4096, largest store side) texels per side, and rewrites each
+`texelFetch(store, coord, lod)` into a fetch at `coord` plus the store's offset
+from its own `u<Prefix>DataOffset<slot>` `ivec2` uniform. A store read any
+other way makes the rewrite throw. Offsets are uniforms, not constants, so every
+layer of a kind shares one program. They are separate vectors rather than one
+array because Three skips re-sending an unchanged vector uniform but re-sends
+arrays on every material switch; an array cost as much as the rebinds it saved. `bindThreePackedData` uploads changed stores from
+`material.onBeforeRender`, comparing `texture.version` per renderer: keyed by
+`renderer.properties`, which a restored context replaces. Uploads honour
+`updateRanges` as row copies. Material clones do not keep `onBeforeRender`, so
+clip and Multiply clones call `copyThreePackedData`. The mixed vector material
+rewrites its shaders with both the fill and the stroke pack. Text layers share
+the glyph-outline pack through their shared glyph resources. Text instance
+colours and the glyph atlas are not float stores and stay separate. Layers take
+`packDataTextures: false` to keep per-store samplers. Stores carry the
+`Symbol.for("hepr.threePackedDataStore")` marker. `describeThreeLoadMemory`
+counts a marked store's CPU data but estimates GPU bytes only for the packed
+texture, so the data is not counted twice. The
+`three-raster-texture-batches`, `three-shared-samplers`,
+`three-packed-data-textures`, `three-compositor-subsets` and
+`composite-span-batching` tests cover these paths;
 driver shader compilation, pixel comparison and FPS remain manual browser checks.
 
 `RasterResolutionPlanner.plan` returns its previous plan while each image's

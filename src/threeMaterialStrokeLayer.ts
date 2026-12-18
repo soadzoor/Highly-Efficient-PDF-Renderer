@@ -12,6 +12,7 @@ import {
   sceneStrokeRecords, splitStrokeTextures, type SplitStrokeTextures, type StrokeRecords, type StrokeTextureData
 } from "./strokeRecords";
 import { acquireThreeVectorClipTexture, initializeThreeVectorClip } from "./threeVectorClips";
+import { bindThreePackedData, ThreePackedDataTextures } from "./threePackedDataTextures";
 import { ThreeVectorDrawRuns, type StoredVectorLodSelection } from "./threeVectorDrawRuns";
 import type { ThreeVectorDrawPlan } from "./threeVectorDrawPlan";
 import * as THREE from "three";
@@ -45,6 +46,8 @@ interface StrokeLayerOptions {
   colorCompositing?: ThreeColorCompositing;
   strokeCurveEnabled: boolean;
   vectorOverride: [number, number, number, number];
+  /** WebGL: read every store from one packed texture (see `threePackedDataTextures.ts`). Defaults to true. */
+  packDataTextures?: boolean;
 }
 
 interface ViewportPixels {
@@ -78,6 +81,8 @@ export class ThreeMaterialStrokeLayer {
   private readonly segmentTailTextureB: THREE.DataTexture;
   private readonly segmentTailStyleTexture: THREE.DataTexture;
   private readonly segmentTailBoundsTexture: THREE.DataTexture;
+  /** The WebGL material's packed stores; null for WebGPU or when packing is off. */
+  private readonly packedData: ThreePackedDataTextures | null = null;
   private readonly segmentSplit: number;
   /** Style data still belongs to the scene or LOD store; recoloring copies it first. */
   private styleDataShared = true;
@@ -188,10 +193,23 @@ export class ThreeMaterialStrokeLayer {
       this.minimumStrokeWidthUniform = webGpuMaterial.minimumStrokeWidthUniform;
       material = webGpuMaterial.material;
     } else {
+      const stores = {
+        uSegmentTexA: this.segmentTextureA,
+        uSegmentTexB: this.segmentTextureB,
+        uSegmentStyleTex: this.segmentStyleTexture,
+        uSegmentBoundsTex: this.segmentBoundsTexture,
+        uSegmentTailTexA: this.segmentTailTextureA,
+        uSegmentTailTexB: this.segmentTailTextureB,
+        uSegmentTailStyleTex: this.segmentTailStyleTexture,
+        uSegmentTailBoundsTex: this.segmentTailBoundsTexture
+      };
+      const packed = this.packedData = options.packDataTextures === false ? null
+        : new ThreePackedDataTextures("Stroke", Object.entries(stores).map(([name, texture]) => ({ name, texture })));
+      const shader = (source: string) => packed ? packed.rewrite(source) : source;
       material = new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3,
-        vertexShader: normalizeThreeRawShaderSource(CORE_STROKE_VERTEX_SHADER_SOURCE),
-        fragmentShader: normalizeThreeStrokeRawFragmentShaderSource(CORE_STROKE_FRAGMENT_SHADER_SOURCE),
+        vertexShader: shader(normalizeThreeRawShaderSource(CORE_STROKE_VERTEX_SHADER_SOURCE)),
+        fragmentShader: shader(normalizeThreeStrokeRawFragmentShaderSource(CORE_STROKE_FRAGMENT_SHADER_SOURCE)),
         transparent: false,
         depthTest: false,
         depthWrite: false,
@@ -199,17 +217,10 @@ export class ThreeMaterialStrokeLayer {
         toneMapped: false,
         defines: { HEPR_SPLIT_STROKE_STORE: "" },
         uniforms: {
-          uSegmentTexA: { value: this.segmentTextureA },
-          uSegmentTexB: { value: this.segmentTextureB },
-          uSegmentStyleTex: { value: this.segmentStyleTexture },
-          uSegmentBoundsTex: { value: this.segmentBoundsTexture },
+          ...(packed ? packed.uniforms : Object.fromEntries(Object.entries(stores).map(([name, value]) => [name, { value }]))),
           uSegmentTexSize: {
             value: new Int32Array([head.width, head.height])
           },
-          uSegmentTailTexA: { value: this.segmentTailTextureA },
-          uSegmentTailTexB: { value: this.segmentTailTextureB },
-          uSegmentTailStyleTex: { value: this.segmentTailStyleTexture },
-          uSegmentTailBoundsTex: { value: this.segmentTailBoundsTexture },
           uSegmentTailTexSize: {
             value: new Int32Array([tail.width, tail.height])
           },
@@ -226,6 +237,7 @@ export class ThreeMaterialStrokeLayer {
           uVectorOverride: { value: this.vectorOverrideUniform }
         }
       });
+      if (packed) bindThreePackedData(material, [packed]);
     }
     configureStraightAlphaBlending(material);
 
@@ -252,7 +264,8 @@ export class ThreeMaterialStrokeLayer {
     return { options: this.mixedOptions, pageBinding: this.mixedPageBinding,
       clipTexture: this.vectorClipTexture, zoomUniform: this.zoomUniform,
       useLocalToClipUniform: this.useLocalToClipUniform, localUnitsPerPixelUniform: this.localUnitsPerPixelUniform,
-      curveUniform: this.curveUniform, minimumStrokeWidthUniform: this.minimumStrokeWidthUniform };
+      curveUniform: this.curveUniform, minimumStrokeWidthUniform: this.minimumStrokeWidthUniform,
+      packedData: this.packedData };
   }
 
   setOptionalContentVisibility(snapshot: OptionalContentSnapshot): void {
@@ -406,6 +419,7 @@ export class ThreeMaterialStrokeLayer {
     this.segmentTailTextureB.dispose();
     this.segmentTailStyleTexture.dispose();
     this.segmentTailBoundsTexture.dispose();
+    this.packedData?.dispose();
   }
 
   private updateVisibleSegments(

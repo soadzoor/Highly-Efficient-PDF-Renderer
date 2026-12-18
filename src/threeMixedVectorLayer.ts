@@ -5,6 +5,7 @@ import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMater
 import { bindRawPageTransform, type ThreePageBinding } from "./threePageTransforms";
 import { createThreeInstanceVectorClipMaterial, initializeThreeVectorClip } from "./threeVectorClips";
 import { configureStraightAlphaBlending } from "./threeMaterialBlending";
+import { bindThreePackedData, type ThreePackedDataTextures } from "./threePackedDataTextures";
 import { normalizeThreeRawShaderSource, normalizeThreeStrokeRawFragmentShaderSource } from "./threeRawShaderColorSpace";
 import { pdfShapeCoverageGlsl } from "./pdfShapeCoverage";
 import { MIXED_VECTOR_VERTEX_SHADER_SOURCE, MIXED_VECTOR_FRAGMENT_SHADER_SOURCE,
@@ -306,16 +307,20 @@ export class ThreeMixedVectorLayer {
     } else {
       const fillMaterial = this.options.fill.mesh.material as THREE.RawShaderMaterial;
       const strokeMaterial = this.options.stroke.mesh.material as THREE.RawShaderMaterial;
+      // The borrowed uniforms hold the layers' packed stores, if they pack.
+      const packs = [fill.packedData, stroke.packedData].filter((pack): pack is ThreePackedDataTextures => pack !== null);
+      const shader = (source: string) => packs.reduce((result, pack) => pack.rewrite(result), source);
       material = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3,
         // Three projects fills directly. Remove the unused native bounds sampler
         // so it does not consume a texture unit on smaller WebGL contexts.
-        vertexShader: normalizeThreeRawShaderSource(pdfShapeCoverageGlsl(MIXED_VECTOR_VERTEX_SHADER_SOURCE))
-          .replace("uniform int uFillClipBoundsEnabled;", "const int uFillClipBoundsEnabled = 0;"),
-        fragmentShader: normalizeThreeStrokeRawFragmentShaderSource(pdfShapeCoverageGlsl(MIXED_VECTOR_FRAGMENT_SHADER_SOURCE)),
+        vertexShader: shader(normalizeThreeRawShaderSource(pdfShapeCoverageGlsl(MIXED_VECTOR_VERTEX_SHADER_SOURCE))
+          .replace("uniform int uFillClipBoundsEnabled;", "const int uFillClipBoundsEnabled = 0;")),
+        fragmentShader: shader(normalizeThreeStrokeRawFragmentShaderSource(pdfShapeCoverageGlsl(MIXED_VECTOR_FRAGMENT_SHADER_SOURCE))),
         uniforms: { ...fillMaterial.uniforms, ...strokeMaterial.uniforms,
           uMixedVectorEnabled: { value: this.vectorEnabled } },
         defines: { HEPR_SPLIT_STROKE_STORE: "" }, depthTest: strokeMaterial.depthTest,
         depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+      bindThreePackedData(material, packs);
       bindRawPageTransform(material, pageBinding);
     }
     configureStraightAlphaBlending(material);

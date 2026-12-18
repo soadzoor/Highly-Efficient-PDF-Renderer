@@ -7,6 +7,7 @@ import { getEditorSceneTranslationHint } from "./editorScenePreview";
 import { editorPreviewRectangleClipTexels, type EditorPreviewSceneUpdate } from "./editorPreviewSceneUpdate";
 import { patchThreeEditorPreviewTexture } from "./threeEditorPreview";
 import { pinThreeSharedSamplers } from "./threeSharedSamplers";
+import { copyThreePackedData } from "./threePackedDataTextures";
 
 const materialTextures = new WeakMap<THREE.Material, THREE.DataTexture>();
 type NodeClipCloner = (source: THREE.Material, target: THREE.Material, clipIndex: number | null, texture: THREE.DataTexture) => void;
@@ -161,6 +162,7 @@ function cloneWithVectorClip(source: THREE.Material, clipIndex: number | null): 
   const material = source.clone();
   copyThreePdfShapeUniform(source, material);
   copyThreePaintFold(source, material);
+  copyThreePackedData(source, material);
   if (source instanceof THREE.RawShaderMaterial && material instanceof THREE.RawShaderMaterial) {
     // The shared core shaders already fall back to the instance stream when the
     // uniform selects it, so only the uniform changes.

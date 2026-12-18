@@ -5,7 +5,7 @@ import type { VectorStrokeLodRuntime } from "./vectorStrokeLodCore";
 import { explicitStrokePaintOrigins } from "./vectorStrokePaintOrder";
 import { scenePaintSpanSegments } from "./scenePaintGraph";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
-import { VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
+import { orderRunsBySpan, VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
 import { VectorStrokeRedundancy } from "./vectorStrokeRedundancy";
 import { VectorRunClipElision } from "./vectorRunClipElision";
 import {
@@ -394,7 +394,10 @@ export class VectorOrderedBatches {
     // final order. No intermediate instance copy or per-run array views.
     // The scheduler includes coarse text bounds; LOD retains the same safe
     // batching as exact glyphs without moving overlapping paints out of order.
-    const order = this.scheduler?.schedule(this.visiblePaints) ?? this.visiblePaints;
+    // Paints are taken in span order, so batches stay in span order even where
+    // the graph moved a root paint ahead of a composite, or nothing schedules.
+    const paints = orderRunsBySpan(this.visiblePaints, this.segments);
+    const order = this.scheduler?.schedule(paints) ?? paints;
     for (const runIndex of order) {
       const run = this.sourceRuns[runIndex];
       const segment = this.segments ? this.segments[runIndex] : 0;

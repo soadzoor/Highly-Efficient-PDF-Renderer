@@ -12,6 +12,7 @@ try {
   const { strokePaintOrigins, setStrokePaintOrigins } = await import("../src/vectorStrokePaintOrder.ts");
   const { ThreeVectorLodStrokeLayer } = await import("../src/vectorStrokeLod.ts");
   const { ThreeMaterialStrokeLayer } = await import("../src/threeMaterialStrokeLayer.ts");
+  const { getThreePackedData } = await import("../src/threePackedDataTextures.ts");
   const fields = ["endpoints", "primitiveMeta", "primitiveBounds", "styles"];
   const scene = { ...createEmptyVectorScene(), segmentCount: 320, maxHalfWidth: .5,
     bounds: { minX: 0, minY: 0, maxX: 100, maxY: 100 },
@@ -166,9 +167,12 @@ try {
     assert.equal(shader.uniforms.uSegmentSplit.value, expected.split);
     assert.deepEqual([...shader.uniforms.uSegmentTexSize.value], [expected.head.endpoints.width, expected.head.endpoints.height]);
     assert.deepEqual([...shader.uniforms.uSegmentTailTexSize.value], [expected.tail.endpoints.width, expected.tail.endpoints.height]);
+    // WebGL reads the stores through the layer's packed texture.
+    const [pack] = getThreePackedData(shader);
+    for (const [name, uniform] of Object.entries(pack.uniforms)) assert.equal(shader.uniforms[name], uniform);
     for (const field of fields) {
-      assert.equal(shader.uniforms[`uSegmentTail${textureNames[field].replace("Texture", "Tex")}`].value,
-        material[`segmentTail${textureNames[field]}`], "the shader binds each tail texture");
+      assert.equal(pack.store(`uSegmentTail${textureNames[field].replace("Texture", "Tex")}`),
+        material[`segmentTail${textureNames[field]}`], "the shader reads each tail texture");
     }
   };
   storePrebuiltVectorStrokeLodRuntime(scene, runtime);

@@ -1092,13 +1092,15 @@ async function run() {
     }
     const corruptRasterTables = [
       {
-        label: "reserved flag bits",
+        // Every flag bit is assigned since JPEG 2000 storage took 0x80, so corrupt the byte into two
+        // extended storage kinds (binary + JPEG 2000) at once, which no writer emits.
+        label: "conflicting storage flags",
         bytes: (() => {
           const bytes = photoOverlayTableBytes.slice();
-          bytes[firstLayerFlagsOffset] |= 0x80;
+          bytes[firstLayerFlagsOffset] |= 0x20 | 0x80;
           return bytes;
         })(),
-        expectedError: /layer 0 has reserved flag bits/
+        expectedError: /layer 0 has conflicting storage flags/
       },
       {
         label: "truncated matrices",
@@ -1117,11 +1119,19 @@ async function run() {
     }
 
     const miscountedRasterZip = await readZip(photoOverlayZipBlob);
+    const photoOverlayRasterEntry = photoOverlayManifest.scene.rasterLayers;
     miscountedRasterZip.file("manifest.json", JSON.stringify({
       ...photoOverlayManifest,
       scene: {
         ...photoOverlayManifest.scene,
-        rasterLayers: { ...photoOverlayManifest.scene.rasterLayers, count: photoOverlayManifest.scene.rasterLayers.count + 1 }
+        rasterLayers: {
+          ...photoOverlayRasterEntry,
+          count: photoOverlayRasterEntry.count + 1,
+          // Keep the per-layer interpolation string consistent, so the table count is what disagrees.
+          ...(typeof photoOverlayRasterEntry.interpolation === "string"
+            ? { interpolation: `${photoOverlayRasterEntry.interpolation}-` }
+            : {})
+        }
       }
     }));
     await assert.rejects(

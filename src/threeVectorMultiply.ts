@@ -1,10 +1,12 @@
 import * as THREE from "three";
 import { multiplyFragmentGlsl } from "./vectorMultiply";
+import { copyThreePackedData } from "./threePackedDataTextures";
 
 /** Clone one paint pass while sharing all camera/geometry uniform references. */
 export function createThreeMultiplyMaterial(source: THREE.Material, pass: 0 | 1,
   premultiplied = false): THREE.Material {
   const material = source.clone();
+  copyThreePackedData(source, material);
   if (source instanceof THREE.RawShaderMaterial && material instanceof THREE.RawShaderMaterial) {
     material.uniforms = source.uniforms;
     if (!premultiplied) material.fragmentShader = multiplyFragmentGlsl(source.fragmentShader);

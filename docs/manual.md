@@ -1513,6 +1513,21 @@ frame. `three.rasterDraws` counts image draws after batching,
 `three.rasterTextureBatchRebuild` times their construction. If a batch shader
 cannot be prepared, a warning is logged and the original image draws remain.
 
+In the Three.js WebGL integration, each fill, stroke and text layer reads its
+float geometry stores from one packed texture instead of up to eight separate
+ones. Text layers that share a glyph store also share one packed texture of its
+outlines. Instance colours (bytes) and the glyph raster atlas (filtered) stay
+separate textures. Each store keeps its own layout and values; the shader only
+adds the store's offset in the packed texture. Programs alternate between fill,
+stroke and text in paint order. Each switch now rebinds one data texture
+instead of up to eight. Packed textures stay within 4096 texels per
+side unless one store is already larger; stores that do not fit together are
+split across several textures. Data is uploaded with `copyTextureToTexture`
+straight from the stores' existing arrays, so CPU memory does not grow. GPU
+memory grows only by the unused space between stores. A store that changes size
+after its layer is built keeps its earlier data and logs a warning. WebGPU
+keeps separate textures.
+
 Native WebGL also bounds ordinary fill quads by each instance's clip-chain
 bounds in the orthographic view. The original path coverage, cell-index origin,
 clip tests, masks and paint order remain intact. With `geometryDiagnostics: true`,

@@ -30,6 +30,35 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   added to and removed from a scene. Programs that share the clip store or page
   tables keep those textures on the same units, so switching programs rebinds
   fewer textures.
+- Bind far fewer textures when Three.js WebGL alternates between fills,
+  strokes and text. Each such layer now reads its float data stores from one
+  packed texture instead of up to eight. Text layers sharing a font's glyph
+  outlines share one packed copy of them. Each store's offset is a separate
+  vector uniform, which Three does not re-send while it is unchanged. In the
+  ISO 32000-2 overview, texture rebinds drop from about 2,400 to 1,000 per
+  frame. Fills, strokes and text rebind 1–2.7 textures per draw instead of
+  6–7.5. Steady-state draw submission takes about 17% less CPU time, measured
+  in headless Chrome on WSL's D3D12 path. Values and rendering are unchanged. Stores are uploaded straight from their existing arrays, so CPU
+  memory does not grow. GPU memory grows only by the gaps between packed stores,
+  0.8% of texture allocations in that document. Load-memory diagnostics count
+  the packed textures instead of the stores they replace. WebGPU is unchanged.
+- Batch more of a composited book's content together. A transparency group or
+  a paint with its own blend mode ends the stretch of paints that can share
+  batched draws, so a handful of them scattered through a book split every
+  page's content into separate, separately batched stretches. In documents of
+  at least 1024 paints, top-level paints now move ahead of top-level composites
+  on other pages that they cannot reach, so they join one stretch. Paints that
+  overlap a composite, with the margin the draw scheduler already keeps around
+  each page, stay after it, as does everything after a paint whose extent is
+  unknown. The ISO 32000-2 overview has 13 Multiply paints and 3 transparency
+  groups, each on its own page. Its Three.js frames drop from 361 draws to 242,
+  and draw submission takes about 20% less CPU time, measured in headless
+  Chrome on WSL's D3D12 path. The native plans' vector draws drop from 276 to
+  171. Rendering is unchanged while the largest page is at least 256 pixels on
+  screen. Below that, only paints a fraction of a pixel apart can swap order,
+  as the scheduler already allows. At the ISO overview, 39 pixels change by at
+  most 5 of 255 levels. Scenes eligible for Vector LOD overview levels keep
+  their order.
 - Stop composited Three.js documents from stalling while panning past page
   edges. The compositor rebuilt its paint plan, and every span's batch lookup
   with it, whenever an image or gradient left the view or a batch emptied; on
@@ -75,6 +104,13 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   selects (`appearance: base-select`) now draw the option list in the page,
   styled like the toolbar. Other browsers keep their native list, where an
   option's cursor cannot be styled.
+- Make the opt-in `test:conversion` and `test:browser` suites pass again; three
+  of their checks had gone stale. JPEG 2000 storage took the last free
+  raster-layer flag bit, so the corrupt-HEP case now sets two storage kinds at
+  once. A miscounted raster manifest now keeps its per-layer interpolation
+  string the same length, so the table-count check rejects it. Three.js fill
+  culling uploads instance indices only when the visible list changes, so its
+  test now culls one of two squares instead of keeping a lone visible one.
 
 ## [0.2.6] - 2026-12-17
 
