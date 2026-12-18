@@ -34,6 +34,8 @@ import {
   createThreePdfLayerControls,
   createTextSelectionController,
   pdfObjectGenerator,
+  setThreeWebGLProgramRetention,
+  setThreeWebGPUPipelineRetention,
   prebuildTextLod,
   consumeVectorStrokeLodBuildTiming,
   resetVectorStrokeLodBuildTiming,
@@ -94,6 +96,7 @@ const exampleMenu = document.querySelector<HTMLDivElement>("#example-menu");
 const downloadDataButton = document.querySelector<HTMLButtonElement>("#download-data");
 const downloadPdfButton = document.querySelector<HTMLButtonElement>("#download-pdf");
 const backendSelect = document.querySelector<HTMLSelectElement>("#backend-select");
+const shaderCacheCheckbox = document.querySelector<HTMLInputElement>("#shader-cache-checkbox");
 const vectorLodSelect = document.querySelector<HTMLSelectElement>("#vector-lod-select");
 const textLodSelect = document.querySelector<HTMLSelectElement>("#text-lod-select");
 const minimumStrokeWidthInput = document.querySelector<HTMLInputElement>("#minimum-stroke-width-input");
@@ -150,6 +153,7 @@ if (
   !downloadDataButton ||
   !downloadPdfButton ||
   !backendSelect ||
+  !shaderCacheCheckbox ||
   !vectorLodSelect ||
   !textLodSelect ||
   !minimumStrokeWidthInput ||
@@ -206,6 +210,7 @@ const fileInputElement = fileInput;
 const downloadDataButtonElement = downloadDataButton;
 const downloadPdfButtonElement = downloadPdfButton;
 const backendSelectElement = backendSelect;
+const shaderCacheCheckboxElement = shaderCacheCheckbox;
 const vectorLodSelectElement = vectorLodSelect;
 const textLodSelectElement = textLodSelect;
 const minimumStrokeWidthInputElement = minimumStrokeWidthInput;
@@ -803,8 +808,15 @@ function createWebGlThreeRenderer(targetCanvas: HTMLCanvasElement): THREE.WebGLR
     powerPreference: "high-performance"
   });
   configureThreeRenderer(nextRenderer, THREE.SRGBColorSpace);
+  setThreeWebGLProgramRetention(nextRenderer, shaderCacheCheckboxElement.checked);
   loadDiagnostics.monitorRenderer(nextRenderer, targetCanvas);
   return nextRenderer;
+}
+
+function disposeThreeRenderer(target: ThreeExampleRenderer): void {
+  if (target instanceof THREE.WebGLRenderer) setThreeWebGLProgramRetention(target, false);
+  else setThreeWebGPUPipelineRetention(target, false);
+  target.dispose();
 }
 
 async function createWebGpuThreeRenderer(targetCanvas: HTMLCanvasElement): Promise<WebGPURenderer> {
@@ -829,6 +841,7 @@ async function createWebGpuThreeRenderer(targetCanvas: HTMLCanvasElement): Promi
     await nextRenderer.init();
     loadDiagnostics.monitorRenderer(nextRenderer, targetCanvas);
     stopThreeInternalAnimationLoop(nextRenderer);
+    setThreeWebGPUPipelineRetention(nextRenderer, shaderCacheCheckboxElement.checked);
     return nextRenderer;
   } catch (error) {
     const failedRenderer = nextRenderer as WebGPURenderer & {
@@ -931,7 +944,7 @@ async function prepareThreeRendererBackend(
     signal?.throwIfAborted();
     return { backend, canvas: nextCanvas, renderer: nextRenderer };
   } catch (error) {
-    nextRenderer.dispose();
+    disposeThreeRenderer(nextRenderer);
     throw error;
   }
 }
@@ -955,7 +968,7 @@ function installThreeRendererBackend(
   if (disposeCurrentPdfObject) {
     disposeCurrentObject();
   }
-  renderer.dispose();
+  disposeThreeRenderer(renderer);
 
   previousCanvas.replaceWith(prepared.canvas);
   canvasElement = prepared.canvas;
@@ -1214,6 +1227,11 @@ function changeThreeRendererBackend(backend: HeprRendererType): void {
 }
 
 backendSelectElement.addEventListener("change", () => changeThreeRendererBackend(readBackendMode()), { signal: lifetimeSignal });
+
+shaderCacheCheckboxElement.addEventListener("change", () => {
+  if (renderer instanceof THREE.WebGLRenderer) setThreeWebGLProgramRetention(renderer, shaderCacheCheckboxElement.checked);
+  else setThreeWebGPUPipelineRetention(renderer, shaderCacheCheckboxElement.checked);
+}, { signal: lifetimeSignal });
 
 vectorLodSelectElement.addEventListener("change", () => {
   const vectorLod = readVectorLodMode();
@@ -2014,7 +2032,7 @@ function disposeExample(): void {
   disposeCurrentObject();
   controls.dispose();
   reader.dispose();
-  renderer.dispose();
+  disposeThreeRenderer(renderer);
 }
 
 function readThreeObjectOptions(): Omit<HeprThreeObjectOptions, "rendererType"> & { ocrTextOnly: boolean; compressScans: boolean; pageLoading: "all" | "auto" | "eager" } {
@@ -2255,7 +2273,7 @@ async function loadSource(
       setDownloadDataButtonState(Boolean(currentPdfObject)); setDownloadPdfButtonState(Boolean(lastDownloadablePdf)); requestRender();
     }
     if (pendingObject && pendingObject !== currentPdfObject) pendingObject.dispose();
-    preparedBackend?.renderer.dispose();
+    if (preparedBackend) disposeThreeRenderer(preparedBackend.renderer);
     if (activeLoadToken === loadToken) {
       sourceLoadController = null;
       setLoadingProgress(false);
@@ -2453,7 +2471,7 @@ async function reloadSourceWithBackend(backend: HeprRendererType, reparseSource 
     }
     nextObject?.dispose();
     nextObject = null;
-    preparedBackend?.renderer.dispose();
+    if (preparedBackend) disposeThreeRenderer(preparedBackend.renderer);
     preparedBackend = null;
     const message = error instanceof Error ? error.message : String(error);
     if (activeLoadToken !== loadToken) {
@@ -2475,7 +2493,7 @@ async function reloadSourceWithBackend(backend: HeprRendererType, reparseSource 
     );
   } finally {
     nextObject?.dispose();
-    preparedBackend?.renderer.dispose();
+    if (preparedBackend) disposeThreeRenderer(preparedBackend.renderer);
     vectorLodReservation?.release();
     if (activeLoadToken === loadToken) {
       sourceLoadController = null;
@@ -2646,6 +2664,7 @@ function updateThreeBackendSelectDisabledState(): void {
 
 function setLoadControlsEnabled(enabled: boolean): void {
   if (!enabled) viewerPrintAction?.cancel();
+  shaderCacheCheckboxElement.disabled = !enabled;
   ocrTextCheckboxElement.disabled = !enabled || Boolean(pdfEditor) || currentPdfObject?.sourceKind === "hep";
   if (enabled && currentPdfObject) ocrTextCheckboxElement.checked = currentPdfObject.sourceOptions?.ocrTextOnly === true;
   compressScansCheckboxElement.disabled = !enabled || Boolean(pdfEditor) || currentPdfObject?.sourceKind === "hep";

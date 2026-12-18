@@ -9,6 +9,8 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
     ? `${specifier}.ts` : specifier, context);
 } });
 const { createThreeWebGpuDirectPass } = await import("../src/threeWebGpuDirectPass.ts");
+const { compileThreeMaterialRoots } = await import("../src/threeShaderPreparation.ts");
+const { setThreeWebGPUPipelineRetention } = await import("../src/threeWebGpuPipelines.ts");
 const { installThreeWebGpuSubmissionBatch } = await import("../src/threeWebGpuSubmissionBatch.ts");
 const { enableThreeNodePaintFold, createThreeNodeSurfacePaintFoldMaterial } = await import("../src/threeWebGpuPaintFold.ts");
 const { createThreePaintFoldRestorer, threePaintFoldState, THREE_GRADIENT_MASK_VECTORS } = await import("../src/threePaintFold.ts");
@@ -56,7 +58,13 @@ class TestBackend extends Backend {
   get coordinateSystem() { return THREE.WebGPUCoordinateSystem; }
   hasFeature() { return false; }
   createNodeBuilder(mesh, host) { return new WGSLNodeBuilder(mesh, host); }
-  createRenderPipeline(object) { this.get(object.pipeline).pipeline = {}; }
+  pipelineBuilds = 0;
+  createRenderPipeline(object) {
+    this.pipelineBuilds++;
+    const data = this.get(object.pipeline);
+    if (this.failPipeline) data.error = true;
+    else data.pipeline = {};
+  }
   getRenderCacheKey() { return "test"; }
   needsRenderUpdate() { return false; }
   createTexture(texture) { this.get(texture).texture = this.device.createTexture(); }
@@ -144,15 +152,19 @@ function texture(version) {
 const previousSelf = globalThis.self, previousUsage = globalThis.GPUBufferUsage;
 globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
 globalThis.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64 };
+async function createRenderer(backend) {
+  const renderer = new Renderer(backend, { outputBufferType: THREE.UnsignedByteType });
+  renderer.isWebGPURenderer = true;
+  renderer.library = new StandardNodeLibrary(); renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  await renderer.init(); renderer._animation.stop();
+  return renderer;
+}
 let renderer, batch;
 const geometries = [], materials = [], textures = [], targets = [];
 try {
   assert.equal(createThreeWebGpuDirectPass({}), null, "unrecognized hosts retain the normal renderer path");
   const backend = new TestBackend();
-  renderer = new Renderer(backend, { outputBufferType: THREE.UnsignedByteType });
-  renderer.isWebGPURenderer = true;
-  renderer.library = new StandardNodeLibrary(); renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
-  await renderer.init(); renderer._animation.stop();
+  renderer = await createRenderer(backend);
   const lifecycle = { lightingBegin: 0, lightingFinish: 0, inspectorBegin: 0, inspectorFinish: 0 };
   for (const [owner, method, count] of [[renderer.lighting, "beginRender", "lightingBegin"],
     [renderer.lighting, "finishRender", "lightingFinish"], [renderer.inspector, "beginRender", "inspectorBegin"],
@@ -373,6 +385,7 @@ try {
   targets[0].addEventListener("dispose", () => disposals.target++);
   direct.dispose?.();
   assert.deepEqual(disposals, { geometry: 0, material: 0, texture: 0, target: 0 }, "direct passes never own the borrowed draw resources");
+  await verifyPipelineRetention();
   console.log("Three WebGPU direct passes: exact queued values, masks, targets, evolving draws, host state and failure recovery passed");
 } finally {
   batch?.dispose(); renderer?.dispose();
@@ -383,4 +396,76 @@ try {
   hooks.deregister();
   if (previousSelf === undefined) delete globalThis.self; else globalThis.self = previousSelf;
   if (previousUsage === undefined) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = previousUsage;
+}
+
+// Use Three's real r186 pipeline manager, WGSL generation and material disposal.
+async function verifyPipelineRetention() {
+  const renderer = await createRenderer(new TestBackend());
+  const previousFrame = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = callback => setImmediate(callback);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  const manager = renderer._pipelines, original = manager.getForRender;
+  const target = new THREE.RenderTarget(8, 8, { depthBuffer: false });
+  renderer.setRenderTarget(target);
+  async function prepare(value, options = {}) {
+    const { material, color } = paint();
+    color.value.set(value, 0.2, 0.4, 1);
+    const geometry = new THREE.PlaneGeometry(value, 1);
+    try {
+      await compileThreeMaterialRoots(renderer, camera, [new THREE.Mesh(geometry, material)], options);
+      return [...manager.caches.values()][0];
+    } finally {
+      material.dispose();
+      geometry.dispose();
+    }
+  }
+  try {
+    const initial = await prepare(1);
+    assert(initial);
+    assert.equal(manager.caches.size, 0, "the default releases pipelines with their last material");
+    setThreeWebGPUPipelineRetention(renderer, true);
+    const retained = await prepare(2);
+    assert.notEqual(initial, retained);
+    assert.equal(manager.caches.size, 1);
+    assert.equal(renderer._objects._renderObjects.size, 0, "the extra reference keeps no render objects");
+    setThreeWebGPUPipelineRetention(renderer, true);
+    const builds = renderer.backend.pipelineBuilds;
+    assert.equal(await prepare(3), retained, "new geometry and uniform values reuse the same compiled pipeline");
+    assert.equal(renderer.backend.pipelineBuilds, builds, "a cache hit skips device pipeline creation");
+    assert.deepEqual([retained, retained.vertexProgram, retained.fragmentProgram].map(item => item.usedTimes), [1, 1, 1]);
+    setThreeWebGPUPipelineRetention(renderer, false);
+    assert.equal(manager.caches.size, 0);
+    assert.equal(manager.programs.vertex.size + manager.programs.fragment.size, 0, "disable also releases the shader stages");
+
+    setThreeWebGPUPipelineRetention(renderer, true);
+    const pending = prepare(4);
+    setThreeWebGPUPipelineRetention(renderer, false);
+    setThreeWebGPUPipelineRetention(renderer, true);
+    await pending;
+    assert.equal(manager.caches.size, 0, "late compilation cannot populate a replacement cache");
+    const controller = new AbortController();
+    const cancelled = prepare(5, { signal: controller.signal });
+    controller.abort(new Error("cancel warm-up"));
+    await assert.rejects(cancelled, /cancel warm-up/);
+    assert.equal(manager.caches.size, 0, "cancelled warm-ups retain no pipelines");
+    renderer.backend.failPipeline = true;
+    await prepare(6);
+    assert.equal(manager.caches.size, 0, "a resolved compile with a failed GPU pipeline must not poison the cache");
+    renderer.backend.failPipeline = false;
+    const live = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), paint().material);
+    await compileThreeMaterialRoots(renderer, camera, [live]);
+    const [active] = manager.caches.values();
+    assert.equal(active.usedTimes, 2, "one live material and one cache reference");
+    setThreeWebGPUPipelineRetention(renderer, false);
+    assert.equal(active.usedTimes, 1, "disabling releases only the cache reference");
+    live.material.dispose(); live.geometry.dispose();
+    assert.equal(manager.caches.size, 0);
+    assert.equal(manager.getForRender, original);
+  } finally {
+    if (previousFrame === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = previousFrame;
+    setThreeWebGPUPipelineRetention(renderer, false);
+    renderer.setRenderTarget(null);
+    target.dispose();
+    renderer.dispose();
+  }
 }

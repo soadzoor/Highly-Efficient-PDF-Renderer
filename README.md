@@ -151,6 +151,10 @@ Drag to pan and scroll or pinch to zoom. The
 [responsive viewer example](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/blob/main/docs/examples.md#responsive-threejs-viewer)
 adds window resizing and complete viewer cleanup.
 
+For large drawings, call `await pdf.compileForThreeRenderer(renderer, camera)`
+after fitting the camera and before starting the render loop. Apps that reuse a
+WebGL or WebGPU renderer can also [opt into shader reuse across different documents](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/blob/main/docs/api.md#shader-warm-up-and-program-reuse).
+
 Individual pages also expose normal Three.js transforms on both backends:
 
 ```js

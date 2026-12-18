@@ -6,6 +6,16 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Added
+
+- The native and Three.js viewers enable **Cache shaders** by default to reuse
+  WebGL programs and WebGPU pipelines across documents. Disable it in Settings
+  to save GPU memory. Library users still opt in explicitly.
+  Native retains compositor and highlight shaders. Three.js retains warmed
+  programs or pipelines (WebGPU on r186) and successful WebGL mixed-vector
+  checks. The API guide covers warm-up, opt-in caching and cleanup.
+  Reported in #18 by @Benoitkab.
+
 ### Changed
 
 - Draw consecutive images with native WebGL's multi-texture batches in native
@@ -150,9 +160,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   page's first frame could use stale positions.
 - Stop stalling Three.js WebGL when the first page view with mixed fill and
   stroke batches appears. Each view linked a probe of the mixed shader
-  synchronously. The probe now runs once per WebGL context and shader source.
-  Where `KHR_parallel_shader_compile` is available, it runs without blocking.
-  Ordinary draws continue until the probe and Three's own compilation finish.
+  synchronously. Layers drawn together, such as a document's page views, now
+  share one probe per WebGL context and shader source; with **Cache shaders**,
+  later documents reuse it too. Where `KHR_parallel_shader_compile` is
+  available, the probe runs without blocking. Ordinary draws continue until the
+  probe and Three's own compilation finish.
 - Show the pages of documents that need paint compositing in Three.js WebGPU
   page layouts. Depending on the camera distance, whole pages stayed blank:
   the default Reader view of the 1023-page ISO 32000-2 sponsored edition was
@@ -167,6 +179,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   CPU in float64 and keeps three.js's projection. Changes to the rectangle's
   depth writing, polygon offset or transparency now also reach WebGPU's cached
   pipeline. Before, only WebGL applied them.
+- Check the Three.js mixed vector shader on each WebGL context that draws a
+  layer, not only the first, and again after a lost context is restored. Each
+  context is checked once, so a document shown in two renderers, such as a
+  main view and a minimap, does not recompile the check every frame.
 
 ## [0.2.6] - 2026-12-17
 

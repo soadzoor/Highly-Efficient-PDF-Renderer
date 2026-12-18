@@ -49,9 +49,8 @@ export class WebGpuPaintCompositor implements ScenePaintCompositorAdapter<Surfac
   readonly blendsPasses = true;
   private readonly device: any;
   private readonly format: string;
-  private readonly pipeline: any;
-  /** Same shader, premultiplied source-over onto the destination. */
-  private readonly blendPipeline: any;
+  /** Same shader with and without premultiplied source-over blending. */
+  readonly pipelines: { normal: any; blend: any };
   private readonly zero: Surface;
   // An absent soft mask must read as fully opaque, unlike every other input,
   // whose neutral value is transparent black.
@@ -85,9 +84,16 @@ export class WebGpuPaintCompositor implements ScenePaintCompositorAdapter<Surfac
   get paintPlanReused(): boolean { return this.paintPlan.reused; }
   get paintPlanOperations(): number { return this.paintPlan.operations; }
 
-  constructor(device: any, format: string, onDraw?: () => void) {
+  constructor(device: any, format: string, onDraw?: () => void, retained?: WebGpuPaintCompositor["pipelines"]) {
     this.device = device; this.format = format;
     this.onDraw = onDraw;
+    this.pipelines = retained ?? this.createPipelines();
+    this.zero = this.constant(new Uint8Array(4));
+    this.one = this.constant(Uint8Array.of(255, 255, 255, 255));
+  }
+
+  private createPipelines(): WebGpuPaintCompositor["pipelines"] {
+    const { device, format } = this;
     const module = device.createShaderModule({ code: PDF_COMPOSITE_WGSL });
     const layout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: 2, buffer: { type: "uniform", minBindingSize: 48 } },
@@ -97,11 +103,9 @@ export class WebGpuPaintCompositor implements ScenePaintCompositorAdapter<Surfac
       vertex: { module, entryPoint: "vs" },
       fragment: { module, entryPoint: "fs", targets: [{ format, ...(blend ? { blend } : {}) }] },
       primitive: { topology: "triangle-list" } });
-    this.pipeline = device.createRenderPipeline(describe());
     const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
-    this.blendPipeline = device.createRenderPipeline(describe({ color: over, alpha: over }));
-    this.zero = this.constant(new Uint8Array(4));
-    this.one = this.constant(Uint8Array.of(255, 255, 255, 255));
+    return { normal: device.createRenderPipeline(describe()),
+      blend: device.createRenderPipeline(describe({ color: over, alpha: over })) };
   }
 
   /**
@@ -289,11 +293,12 @@ export class WebGpuPaintCompositor implements ScenePaintCompositorAdapter<Surfac
     this.device.queue.writeBuffer(buffer, 0, values);
     const textures = [operation.source, operation.shape, operation.current, operation.stats, operation.initial,
       operation.mask ?? this.one, transfer ? this.transferTexture(transfer) : this.zero];
-    const group = this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [
+    const pipeline = operation.blend ? this.pipelines.blend : this.pipelines.normal;
+    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer, size: 48 } },
       ...textures.map((surface, i) => ({ binding: i + 1, resource: (surface ?? this.zero).view }))
     ] });
-    pass.setPipeline(operation.blend ? this.blendPipeline : this.pipeline);
+    pass.setPipeline(pipeline);
     pass.setBindGroup(0, group); pass.draw(3);
     this.onDraw?.();
   }

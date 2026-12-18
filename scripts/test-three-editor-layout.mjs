@@ -19,6 +19,7 @@ try {
   const buttons = modes.map(pageLayout => ({ dataset: { pageLayout }, disabled: false }));
   let editing = false;
   const controls = vm.createContext({ document: { querySelector: selector => selector === ".reader-layout" ? layout : {} },
+    shaderCacheCheckboxElement: { checked: true },
     pageLayoutButtons: buttons, drawingSelection: { disable: noop }, textSelection: { disable: noop, enable: noop }, annotationOverlay: { hide: noop },
     textSelectionCheckboxElement: {}, ocrTextCheckboxElement: {}, pageStreamingCheckboxElement: {}, compressScansCheckboxElement: {}, annotationInteraction: null,
     currentPdfObject: { sourceKind: "pdf", sourceOptions: {}, resumePageLoading: noop }, editorInitialization: null, editorModeButton: { setAttribute: noop },
@@ -32,7 +33,9 @@ try {
     for (const option of layout.options) assert.equal(option.disabled, active && !["reader", "grid"].includes(option.value));
     for (const button of buttons) assert.equal(button.disabled, active && !["reader", "grid"].includes(button.dataset.pageLayout));
     controls.setLoadControlsEnabled(false); assert(layout.disabled); assert(buttons.every(button => button.disabled));
+    assert(controls.shaderCacheCheckboxElement.disabled);
     controls.setLoadControlsEnabled(true); assert(!layout.disabled);
+    assert(!controls.shaderCacheCheckboxElement.disabled);
     for (const button of buttons) assert.equal(button.disabled, active && !["reader", "grid"].includes(button.dataset.pageLayout));
   }
 

@@ -10,7 +10,7 @@ import { normalizeThreeRawShaderSource, normalizeThreeStrokeRawFragmentShaderSou
 import { pdfShapeCoverageGlsl } from "./pdfShapeCoverage";
 import { MIXED_VECTOR_VERTEX_SHADER_SOURCE, MIXED_VECTOR_FRAGMENT_SHADER_SOURCE,
   MIXED_VECTOR_VARYING_VECTORS } from "./nativeWebGlMixedVectorShaders";
-import { compileThreeMaterialRoots, type ThreeShaderCompileHost } from "./threeShaderPreparation";
+import { compileThreeMaterialRoots, retainedMixedVectorProbes, type ThreeShaderCompileHost } from "./threeShaderPreparation";
 import { compileThreeMixedVectorRoots } from "./threeMixedVectorPreparation";
 import { getThreeRenderPerformance } from "./threeRenderPerformance";
 import type { ThreeWebGpuMixedVectorMaterialState } from "./threeWebGpuMixedVectorMaterial";
@@ -85,6 +85,10 @@ export class ThreeMixedVectorLayer {
   /** Ordinary batches drawn only through this layer, which skip writing their own IDs. */
   private deferredOwners = new Set<ThreeVectorDrawRuns>();
   private ready = false;
+  /** WebGL context lifetimes whose probe succeeded; one layer may draw in several renderers. */
+  private preparedContexts = new WeakSet<object>();
+  /** Linked probes this layer shares with other live layers on the same context. */
+  private readonly heldProbes: HeldProbe[] = [];
   private failed = false;
   private disposed = false;
   private preparing: Promise<void> | null = null;
@@ -182,7 +186,7 @@ export class ThreeMixedVectorLayer {
       }
       this.syncMaterialState();
       this.syncUniforms();
-      if (!this.ready) this.prepare(host, camera);
+      this.prepare(host, camera);
       if (!this.ready) return false;
       // Ending a deferral rewrites the owner's batches and shows them again, so
       // nothing that may update source batches can follow suppress().
@@ -434,6 +438,10 @@ export class ThreeMixedVectorLayer {
       if (this.preparing) return;
       const gl = host.getContext?.() as WebGL2RenderingContext | null;
       if (!gl?.createShader) throw new Error("A WebGL 2 context is required to prepare mixed vector shaders.");
+      const context = webGlContextLifetime(gl);
+      this.ready = this.preparedContexts.has(context);
+      if (this.ready) return;
+      if (gl.isContextLost?.()) return;
       const pages = !!this.options.stroke.getMixedVectorResources().pageBinding;
       if (gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) < (pages ? 13 : 11) ||
           gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 3 ||
@@ -441,18 +449,30 @@ export class ThreeMixedVectorLayer {
           gl.getParameter(gl.MAX_VARYING_VECTORS) < MIXED_VECTOR_VARYING_VECTORS) {
         throw new Error("The context cannot bind the mixed vector shader's textures and varyings.");
       }
-      const probe = probeRawMaterial(gl, this.material as THREE.RawShaderMaterial);
-      if (probe === true) { this.ready = true; return; }
+      const probe = probeRawMaterial(gl, this.material as THREE.RawShaderMaterial, context,
+        retainedMixedVectorProbes(host, context), this.heldProbes);
+      if (probe === true) {
+        this.preparedContexts.add(context);
+        this.ready = true;
+        return;
+      }
       // The ordinary meshes keep drawing while the driver links the probe and
       // then Three's own program, so the first page needing this shader does
-      // not stall a frame on either link.
-      this.preparing = probe.then(() => compileThreeMaterialRoots(host, camera, [this.group],
+      // not stall a frame on either link. Preparation ends when it settles, so
+      // a later frame in another renderer prepares that context too.
+      const preparing: Promise<void> = this.preparing = probe.then(() => compileThreeMaterialRoots(host, camera, [this.group],
         { signal: this.preparationAbort.signal })).then(() => {
-        if (this.disposed || this.failed) return;
+        if (this.preparing === preparing) this.preparing = null;
+        if (this.disposed) { this.releaseProbes(); return; }
+        if (this.failed) return;
+        this.preparedContexts.add(context);
         this.ready = true;
         this.options.onPrepared?.();
-      }, error => { if (!this.disposed) this.fallback(error); });
-    } else if (!this.preparing) {
+      }, error => {
+        if (this.disposed) this.releaseProbes();
+        else this.fallback(error);
+      });
+    } else if (!this.ready && !this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");
       this.preparing = compileThreeMixedVectorRoots(host, camera, [this.group], this.preparationAbort.signal).then(() => {
         if (this.disposed || this.failed) return;
@@ -465,6 +485,7 @@ export class ThreeMixedVectorLayer {
   private fallback(error: unknown): void {
     this.restore();
     this.releaseDeferredWrites();
+    this.releaseProbes();
     this.failed = true;
     this.preparationAbort.abort();
     this.disposeEntries();
@@ -480,9 +501,19 @@ export class ThreeMixedVectorLayer {
     this.entries = [];
   }
 
+  /** Later layers probe again once no live layer holds a linked probe (unless the host retains it). */
+  private releaseProbes(): void {
+    for (const { probes, key } of this.heldProbes.splice(0)) {
+      const holders = (probes.get(key) ?? 1) - 1;
+      if (holders > 0) probes.set(key, holders);
+      else probes.delete(key);
+    }
+  }
+
   dispose(): void {
     this.restore();
     this.releaseDeferredWrites();
+    this.releaseProbes();
     this.disposed = true;
     this.preparationAbort.abort();
     this.snapshot = [];
@@ -560,21 +591,50 @@ function ancestorGroupOrder(object: THREE.Object3D): number {
   return 0;
 }
 
-/** Shader sources whose probe linked on a context; the driver links them again identically. */
-const linkedProbes = new WeakMap<WebGL2RenderingContext, Set<string>>();
+const contextLifetimes = new WeakMap<WebGL2RenderingContext, object>();
+
+/** A restored canvas can return the same context object with new capabilities. */
+function webGlContextLifetime(gl: WebGL2RenderingContext): object {
+  let lifetime = contextLifetimes.get(gl);
+  if (!lifetime) {
+    lifetime = {};
+    contextLifetimes.set(gl, lifetime);
+    gl.canvas?.addEventListener?.("webglcontextlost", () => contextLifetimes.delete(gl), { once: true });
+  }
+  return lifetime;
+}
+
+interface HeldProbe { probes: Map<string, number>; key: string; }
+
+/**
+ * Probe sources that linked on a context lifetime, with the number of live
+ * layers holding each. Layers drawn together, such as a document's pages,
+ * share one link; a later document probes again unless its host retains probes.
+ */
+const liveProbes = new WeakMap<object, Map<string, number>>();
 const PROBE_POLL_MS = 10;
 
 /**
  * Link an optional raw program before replacing any ordinary source mesh.
- * Returns true when the program is known to link on this context: probed
- * before, or probed now when the context cannot link in parallel. With
- * KHR_parallel_shader_compile, returns a promise that settles once the link
- * completes, without a status query that would wait for it.
+ * Returns true when the program is known to link on this context lifetime:
+ * held by a live layer, retained by the host, or probed now when the context
+ * cannot link in parallel. With KHR_parallel_shader_compile, returns a promise
+ * that settles once the link completes, without a status query that would wait
+ * for it. A successful probe is recorded in `held` until the layer releases it.
  */
-function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial): true | Promise<void> {
-  const key = `${material.vertexShader}\0${material.fragmentShader}`;
-  let linked = linkedProbes.get(gl);
-  if (linked?.has(key)) return true;
+function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial, context: object,
+  retained: Set<string> | undefined, held: HeldProbe[]): true | Promise<void> {
+  const prefix = "#version 300 es\n#define HEPR_SPLIT_STROKE_STORE\n";
+  const vertex = prefix + material.vertexShader, fragment = prefix + material.fragmentShader;
+  const key = `${vertex}\u0000${fragment}`;
+  let live = liveProbes.get(context);
+  if (!live) liveProbes.set(context, live = new Map());
+  const probes = live;
+  const hold = () => {
+    probes.set(key, (probes.get(key) ?? 0) + 1);
+    held.push({ probes, key });
+  };
+  if (retained?.has(key) || probes.has(key)) { hold(); return true; }
   const shaders: WebGLShader[] = [];
   let program: WebGLProgram | null = null;
   const release = () => {
@@ -586,15 +646,15 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
       if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "Mixed vector shader compilation failed.");
     }
     if (!gl.getProgramParameter(program!, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program!) ?? "Mixed vector shader linking failed.");
-    if (!linked) linkedProbes.set(gl, linked = new Set());
-    linked.add(key);
+    retained?.add(key);
+    hold();
   };
   try {
-    for (const [kind, source] of [[gl.VERTEX_SHADER, material.vertexShader], [gl.FRAGMENT_SHADER, material.fragmentShader]] as const) {
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
       const shader = gl.createShader(kind);
       if (!shader) throw new Error("Unable to create optional mixed vector shader.");
       shaders.push(shader);
-      gl.shaderSource(shader, `#version 300 es\n#define HEPR_SPLIT_STROKE_STORE\n${source}`);
+      gl.shaderSource(shader, source);
       gl.compileShader(shader);
     }
     program = gl.createProgram();

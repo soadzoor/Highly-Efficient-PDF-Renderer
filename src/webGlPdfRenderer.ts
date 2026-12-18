@@ -773,6 +773,11 @@ export class WebGlPdfRenderer {
   private scenePaintVisibility: ScenePaintVisibility | null = null;
   private primitiveColors: NativePrimitiveColors | null = null;
   private primitiveHighlights: WebGlPrimitiveHighlights | null = null;
+  // Core programs already live on the renderer. These two normally belong to
+  // scene resources, so keep only their idle programs between uses if requested.
+  private retainPrograms = false;
+  private retainedCompositorProgram: WebGLProgram | null = null;
+  private retainedHighlightProgram: WebGLProgram | null = null;
 
   private grid: SpatialGrid | null = null;
 
@@ -1722,16 +1727,31 @@ export class WebGlPdfRenderer {
     this.requestFrame();
   }
 
+  setProgramRetention(enabled: boolean): void {
+    this.retainPrograms = enabled;
+    if (enabled) return;
+    if (this.retainedCompositorProgram) this.gl.deleteProgram(this.retainedCompositorProgram);
+    if (this.retainedHighlightProgram) this.gl.deleteProgram(this.retainedHighlightProgram);
+    this.retainedCompositorProgram = this.retainedHighlightProgram = null;
+  }
+
+  private releasePrimitiveHighlights(): void {
+    if (!this.primitiveHighlights) return;
+    this.retainedHighlightProgram = this.primitiveHighlights.dispose(this.retainPrograms);
+    this.primitiveHighlights = null;
+  }
+
   setPrimitiveHighlights(highlights: PrimitiveHighlightSet | null): void {
     if (this.isDisposed) return;
     if (!highlights?.count) {
-      this.primitiveHighlights?.dispose();
-      this.primitiveHighlights = null;
+      this.releasePrimitiveHighlights();
       this.requestFrame();
       return;
     }
     if (!this.primitiveHighlights) {
-      this.primitiveHighlights = new WebGlPrimitiveHighlights(this.gl, (vertex, fragment) => this.createProgram(vertex, fragment));
+      const program = this.retainedHighlightProgram;
+      this.retainedHighlightProgram = null;
+      this.primitiveHighlights = new WebGlPrimitiveHighlights(this.gl, (vertex, fragment) => program ?? this.createProgram(vertex, fragment));
     }
     this.primitiveHighlights?.set(highlights);
     this.requestFrame();
@@ -2066,11 +2086,13 @@ export class WebGlPdfRenderer {
       if (!options.preserveRasterResolution) this.performanceProfiler?.stop();
       this.pageRasterVisibility = undefined;
       this.rasterLayerUpdates.clear();
-      this.paintCompositor?.dispose(); this.paintCompositor = null;
+      if (this.paintCompositor) {
+        this.retainedCompositorProgram = this.paintCompositor.dispose(this.retainPrograms);
+        this.paintCompositor = null;
+      }
       this.optionalContentVisibility = createDefaultOptionalContentSnapshot(scene);
       this.primitiveColors = null;
-      this.primitiveHighlights?.dispose();
-      this.primitiveHighlights = null;
+      this.releasePrimitiveHighlights();
     }
     validateVectorDrawRuns(scene);
     this.scenePaintVisibility = new ScenePaintVisibility(scene);
@@ -2365,6 +2387,7 @@ export class WebGlPdfRenderer {
   }
 
   dispose(): void {
+    this.setProgramRetention(false);
     this.paintCompositor?.dispose(); this.paintCompositor = null;
     this.fillCoverageMetadata = null;
     this.fillDrawData = null;
@@ -4225,7 +4248,10 @@ export class WebGlPdfRenderer {
     };
     profile?.beginSection("drawSubmission");
     if (paintVisibility.requiresCompositing) {
-      this.paintCompositor ??= new WebGlPaintCompositor(this.gl, () => { this.frameDrawCalls++; });
+      if (!this.paintCompositor) {
+        this.paintCompositor = new WebGlPaintCompositor(this.gl, () => { this.frameDrawCalls++; }, this.retainedCompositorProgram);
+        this.retainedCompositorProgram = null;
+      }
       // A group chain holding one paint draws it straight onto the surface,
       // scaled by the chain's opacity and soft mask.
       const folding: WebGlPaintFolding | null = this.paintFoldUnit >= 0 ? {
