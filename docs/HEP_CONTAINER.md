@@ -381,7 +381,7 @@ layer: `0` selects nearest source pixels, `1` selects smooth interpolation, and
 the legacy policy. Readers validate its length and alphabet. This optional
 manifest metadata leaves the binary raster records unchanged; older readers
 ignore it and retain their previous sampling behavior. Nearest layers keep
-nearest GPU sampling and can enter native WebGL texture batches without
+nearest GPU sampling and can enter native WebGL and WebGPU texture batches without
 repacking into smooth strip/atlas batches. Packed monochrome layers retain
 packed storage with direct texel sampling.
 

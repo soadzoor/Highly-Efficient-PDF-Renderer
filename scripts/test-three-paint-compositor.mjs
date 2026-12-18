@@ -92,6 +92,24 @@ try {
     if (backend === "webgl") assert.deepEqual(strokes.map(draw => draw.shape), [0, 1, 0, 1]);
     assert.equal(stroke.mesh.children.length, 1, "the graph handles Multiply without legacy duplicate passes");
     assert.equal(stroke.mesh.children[0].geometry.instanceCount, 2, "subset draws cannot alter ordinary culling buffers");
+    if (backend === "webgpu") {
+      // Three's own WebGPU renderer takes each batch's meshes as a list, rather
+      // than as scene children that join and leave the private scene per batch.
+      const listed = [];
+      const direct = new ThreePaintCompositor(backend, { ...webGpu, createThreeWebGpuDirectPass: renderer => ({
+        render(internal, camera, meshes) {
+          assert.equal(internal.children.length, 0, "batches never join the private scene");
+          listed.push(meshes.length);
+          renderer.render({ children: meshes }, camera);
+          return true;
+        } }) });
+      const directHost = makeRenderer(backend);
+      direct.render(directHost, scene, roots, 32, 24, () => true);
+      const drawn = draws => draws.map(({ call, ...draw }) => draw);
+      assert.deepEqual(drawn(directHost.draws), drawn(host.draws), "listed batches draw what scene batches drew");
+      assert(listed.some(count => count > 0), "the direct pass receives the batches' meshes");
+      direct.dispose();
+    }
     host.draws.length = 0;
     compositor.render(host, scene, roots, 32, 24, () => true);
     // The presented surface is withheld from the pool for one frame so it is

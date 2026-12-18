@@ -6,6 +6,7 @@ export { createThreeWebGpuMixedVectorMaterial } from "./threeWebGpuMixedVectorMa
 export { createThreeWebGpuTextMaterial } from "./threeWebGpuTextMaterial";
 export { createThreeWebGpuRasterMaterial } from "./threeWebGpuRasterMaterial";
 export { createThreeWebGpuRasterStripMaterial } from "./threeWebGpuRasterStripMaterial";
+export { createThreeWebGpuRasterTextureBatchMaterial } from "./threeWebGpuRasterTextureBatchMaterial";
 export { createThreeWebGpuGradientFillMaterial, createThreeWebGpuGradientStrokeMaterial } from "./threeWebGpuGradientMaterial";
 export { enableThreeNodePaintFold, createThreeNodeSurfacePaintFoldMaterial } from "./threeWebGpuPaintFold";
 export { createThreeWebGpuPrimitiveHighlightMaterial } from "./threeWebGpuPrimitiveHighlightMaterial";

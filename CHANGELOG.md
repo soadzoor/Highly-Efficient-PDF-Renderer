@@ -8,15 +8,17 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ### Changed
 
-- Draw consecutive images in the Three.js WebGL integration with native
-  WebGL's multi-texture batches. Whole images that paint one after another
-  share one draw of up to 14 textures (13 with shared page transforms) and 512
-  images, each keeping its own clip, opacity and paint position. In the
-  1023-page ISO 32000-2 sponsored edition's overview, 260 image draws become 43.
-  Batches never cross a vector paint, blend mode or compositor span. Refined
-  pixels update their batch in place. Monochrome, compressed, tiled, repeated
-  and blended images still draw on their own, and WebGPU keeps one draw per
-  image. If the batch shader cannot be prepared, a warning is logged and the
+- Draw consecutive images with native WebGL's multi-texture batches in native
+  WebGPU and in both Three.js backends. Whole images that paint one after
+  another share one draw of up to 14 textures and 512 images, each keeping its
+  own clip, opacity and paint position. Three.js WebGL keeps 13 textures with
+  shared page transforms. In the 1023-page ISO 32000-2 sponsored edition's
+  overview, Three.js WebGL's 260 image draws become 43. Batches never cross a
+  vector paint, blend mode or compositor span. Refined pixels update their
+  batch in place. Monochrome, compressed, tiled, repeated and blended images
+  still draw on their own, as do nearest-filtered images in Three.js. Native
+  WebGPU batches fewer textures on devices that sample fewer than 16 per shader
+  stage. If a batch shader cannot be prepared, a warning is logged and the
   original image draws remain.
 - Spend less CPU per composited Three.js frame. The compositor reuses cached
   draw selections for recorded paint spans without re-checking every run, or
@@ -26,10 +28,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   exact text that coarse text replaces, before selecting from them; these made
   other spans recompute their selections every frame, which the new
   `three.geometrySelections` counter reports. Only image and gradient paints
-  are tested against the view each frame, and WebGL batches draw without being
-  added to and removed from a scene. Programs that share the clip store or page
-  tables keep those textures on the same units, so switching programs rebinds
-  fewer textures.
+  are tested against the view each frame. WebGL and WebGPU batches draw without
+  being added to and removed from a scene; WebGPU adds them only when its
+  private pass falls back to Three's full render. Programs that share the clip
+  store or page tables keep those textures on the same units, so switching
+  programs rebinds fewer textures.
 - Bind far fewer textures when Three.js WebGL alternates between fills,
   strokes and text. Each such layer now reads its float data stores from one
   packed texture instead of up to eight. Text layers sharing a font's glyph
@@ -82,6 +85,12 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   WebGPU. The other pages prepare when they first come into view, as they
   already did while scrolling. Three.js WebGL only linked shared programs per
   page, so its load time barely changes.
+- Draw only the page backgrounds near the view in native WebGPU, as native
+  WebGL already does. WebGPU instanced every page rectangle of the document in
+  each frame and left offscreen pages to the GPU's clipping. Zoomed into the
+  1023-page ISO 32000-2 sponsored edition, it now draws the 2 pages in view
+  instead of 1023. The rectangles are uploaded again only when the set of
+  visible pages changes, so camera motion over the same pages reuses them.
 
 ### Fixed
 
@@ -104,10 +113,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   paint scheduler also gave up on documents with that many pages and paints,
   which left about 11,800 draws per frame. Native WebGL and WebGPU and the
   Three.js integration now apply text LOD in documents with transparency
-  groups. In native renderers, soft-mask contents and single knockout objects
-  still draw exact glyphs; Three.js simplifies those too. The page scheduler
-  now handles any page count, in every renderer. At the fit-all view this
-  document now draws about 74,000 text instances in about 540 batches.
+  groups, including soft-mask contents and single knockout objects. A coarse
+  run that spans several knockout objects draws with the object holding its
+  first glyph. The page scheduler now handles any page count, in every
+  renderer. At the fit-all view this document now draws about 74,000 text
+  instances in about 540 batches.
 - Show a pointer cursor over the options of the Reader toolbar's Layout
   dropdown, not only over its button. Browsers that support customizable
   selects (`appearance: base-select`) now draw the option list in the page,

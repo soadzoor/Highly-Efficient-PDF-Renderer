@@ -1021,7 +1021,7 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
         }
       }
     } else if (this.gpuDirectPass) {
-      const direct = this.gpuDirectPass.render(this.internalScene, this.camera);
+      const direct = this.gpuDirectPass.render(this.internalScene, this.camera, this.directMeshes);
       profile?.add(direct ? "three.directPasses" : "three.hostRenders");
     } else {
       profile?.add("three.hostRenders");
@@ -1097,9 +1097,9 @@ export class ThreePaintCompositor implements ScenePaintCompositorAdapter<THREE.R
   }
   private renderBatch(batch: RenderBatch): void {
     this.target(batch.target);
-    // The direct WebGL frame draws the batch's own list; only a host render
-    // needs the meshes in a scene, which adding and removing them costs.
-    const direct = this.activeGlDirectFrame !== null;
+    // The direct WebGL frame and WebGPU pass draw the batch's own list; only a
+    // host render needs the meshes in a scene, which adding and removing them costs.
+    const direct = this.activeGlDirectFrame !== null || this.gpuDirectPass !== null;
     if (direct) this.directMeshes = batch.meshes;
     else if (batch.meshes.length) this.internalScene.add(...batch.meshes);
     try {

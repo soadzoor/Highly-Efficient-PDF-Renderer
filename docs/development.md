@@ -209,10 +209,10 @@ The [parser benchmark guide](parser-benchmark.md) describes production parser
 measurements and their scope. Run corpus benchmarks manually; the default tests
 do not establish full-corpus visual fidelity or browser performance.
 
-All four backends batch page backgrounds before page content. Native WebGL
-instances the visible page rectangles; native WebGPU instances the document's
-rectangles and lets the GPU clip offscreen pages. WebGPU splits unusually large
-page sets only when needed to respect device buffer limits. Both Three backends
+All four backends batch page backgrounds before page content. Both native
+backends instance only the page rectangles near the view and upload them again
+only when that set of pages changes. WebGPU splits unusually large page sets
+only when needed to respect device buffer limits. Both Three backends
 use one indexed quad with `InstancedBufferGeometry`: each page has one packed
 `(x, y, width, height)` instance (16 bytes), in `scene.pageRects` order. Camera,
 document/ancestor transforms and background-color changes reuse the geometry in
@@ -222,8 +222,8 @@ Native captures report `pageBackgroundBatches` and `pageBackgroundInstances`
 separately from content batches. The viewer's draw-call total includes both,
 plus any compositing and overlay draws. The `webgl-page-background-batching`,
 `webgpu-draw-calls` and `three-page-background-batching` tests cover 396 pages,
-upload reuse, color and cleanup. WebGL also tests visibility changes; WebGPU
-checks bounded allocations; Three verifies both materials, document/ancestor
+upload reuse, visibility changes, color and cleanup. WebGPU also checks
+bounded allocations; Three verifies both materials, document/ancestor
 translation, tilt, nonuniform scale and reflection, and generates WGSL without
 a GPU. Browser draw counts and visual checks remain manual. In each Three
 backend, check the CS-MAP overview, zoom into individual pages, then translate,
@@ -346,11 +346,14 @@ bounds, so Auto retains safe batching across disjoint or equal-color paints.
 Adding coarse bounds invalidates cached dependencies even at an unchanged zoom;
 subsequent exact/coarse selection changes reuse those conservative dependencies.
 Text with Multiply blending stays exact. Scenes requiring effect composition
-use text LOD too: compositor spans draw the plan's selected IDs. Native soft-mask
-contents and single knockout objects draw exact glyphs. In Three.js, text
-batches of such scenes map each coarse ID to the first glyph it replaces, so a
-span covering only some of a batch's paints keeps their coarse text; a knockout
-group draws a coarse run with that glyph's object.
+use text LOD too: compositor spans draw the plan's selected IDs. Every renderer
+maps each coarse ID to the first glyph it replaces, so paints the plan does not
+batch keep their coarse text, and a knockout group draws a coarse run with that
+glyph's object. In Three.js, this applies to spans covering only some of a
+batch's paints. Native renderers draw soft-mask contents and single knockout
+objects from a copy of the selection in glyph order, where any canonical glyph
+range is one contiguous slice. The copy is uploaded once per selection change,
+and only in frames that draw such paints.
 Readable text and primitive color overrides also retain exact glyphs. This keeps direct rendering practical for
 large books without changing HEP data. Three batches consume selected exact or
 coarse IDs directly, without scanning the full glyph store. Its shared paint plan
@@ -361,9 +364,20 @@ fallback. Three also exercises MapControls panning, perspective tilt, lazy
 Off-to-Auto material replacement and temporary text colors. Browser FPS and
 visual checks remain manual.
 
-Three.js WebGL image texture batches (`threeRasterTextureBatches.ts`) reuse the
-native batch shader with constants for whole-image quads and split images as
-native `queueRaster` does. They follow the shared `ThreeVectorDrawPlan` order,
+Native WebGPU image texture batches (`nativeRasterTextureBatchWebGpuShader.ts`)
+mirror the WebGL batch: `queueRaster` collects consecutive whole images with each
+paint's clip root, and `flushRaster` draws them before any other paint, blend,
+Multiply pass or compositor span. Per-frame slots keep their instance buffer and
+bind group, upload only changed instance data and rebind only when a texture or
+the camera buffer changes. The shape-only pipeline variant drops paint opacity
+through `pdfShapeCoverageWgsl`. Three.js image texture batches
+(`threeRasterTextureBatches.ts`) reuse the native batch shader in WebGL, with
+constants for whole-image quads. In WebGPU,
+`threeWebGpuRasterTextureBatchMaterial.ts` builds a node material from the
+single-image pack, clip and output functions. Each slot keeps its own binding:
+Three would otherwise merge slots that share a texture at build time. The
+material reads each instance's clip root from the `aVectorClipIndex` stream.
+Both backends split images as native `queueRaster` does. They follow the shared `ThreeVectorDrawPlan` order,
 stop at compositor segments and are not built when a plan visits segments out of
 order. Batch meshes publish `heprDrawRanges` and an `aRasterIndex` instance
 stream, so the paint compositor can draw any subset of a batch. Scene paint plans

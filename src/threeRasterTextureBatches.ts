@@ -5,6 +5,7 @@ import {
   RASTER_TEXTURE_BATCH_FRAGMENT_GLSL,
   RASTER_TEXTURE_BATCH_VERTEX_GLSL
 } from "./rasterTextureBatchWebGlShaders";
+import { VECTOR_CLIP_INSTANCE_ATTRIBUTE } from "./threeVectorClips";
 
 /** Each image's canonical raster index, which the paint compositor selects subsets by. */
 export const THREE_RASTER_TEXTURE_BATCH_INDEX_ATTRIBUTE = "aRasterIndex";
@@ -12,9 +13,14 @@ export const THREE_RASTER_TEXTURE_BATCH_INDEX_ATTRIBUTE = "aRasterIndex";
 // WebGL 2 guarantees 16 units, and Three warns past MAX_TEXTURE_IMAGE_UNITS
 // counting vertex samplers too: the clip store takes one, page tables two.
 const WEBGL2_MIN_TEXTURE_UNITS = 16;
+// WebGPU guarantees 16 sampled textures and samplers per shader stage. Page
+// tables are read in the vertex stage, so only the clip store shares the
+// fragment stage's textures with the images.
+const WEBGPU_MIN_SAMPLED_TEXTURES = 16;
 
-/** Image textures one Three WebGL batch can sample. */
-export function threeRasterTextureBatchLimit(pageTransforms: boolean): number {
+/** Image textures one Three batch can sample. */
+export function threeRasterTextureBatchLimit(pageTransforms: boolean, webGpu = false): number {
+  if (webGpu) return Math.min(RASTER_BATCH_TEXTURES, WEBGPU_MIN_SAMPLED_TEXTURES - 1);
   return Math.min(RASTER_BATCH_TEXTURES, WEBGL2_MIN_TEXTURE_UNITS - 1 - (pageTransforms ? 2 : 0));
 }
 
@@ -148,9 +154,10 @@ export interface ThreeRasterTextureBatchInstance {
 /**
  * One quad per image. Separate instance streams, not an interleaved buffer,
  * let the paint compositor copy any subset of the images a span still draws.
+ * `clipCodes` adds the node materials' clip stream (`clipIndex + 1`).
  */
 export function createThreeRasterTextureBatchGeometry(instances: readonly ThreeRasterTextureBatchInstance[],
-  pageIndices: boolean): THREE.InstancedBufferGeometry {
+  pageIndices: boolean, clipCodes = false): THREE.InstancedBufferGeometry {
   const geometry = new THREE.InstancedBufferGeometry();
   // Match the native triangle strip's vertex IDs in an indexed Three mesh.
   geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0], 3));
@@ -159,6 +166,7 @@ export function createThreeRasterTextureBatchGeometry(instances: readonly ThreeR
   const matrixABCD = new Float32Array(count * 4), matrixEFOpacityClip = new Float32Array(count * 4);
   const slots = new Float32Array(count), indices = new Float32Array(count);
   const pages = pageIndices ? new Float32Array(count) : null;
+  const clips = clipCodes ? new Float32Array(count) : null;
   instances.forEach((instance, item) => {
     const { matrix } = instance;
     matrixABCD.set([matrix[0], matrix[1], matrix[2], matrix[3]], item * 4);
@@ -166,12 +174,14 @@ export function createThreeRasterTextureBatchGeometry(instances: readonly ThreeR
     slots[item] = instance.slot;
     indices[item] = instance.rasterIndex;
     if (pages) pages[item] = instance.pageIndex ?? 0;
+    if (clips) clips[item] = Math.max(-1, instance.clipIndex) + 1;
   });
   geometry.setAttribute("aRasterMatrixABCD", new THREE.InstancedBufferAttribute(matrixABCD, 4));
   geometry.setAttribute("aRasterEFOpacityClip", new THREE.InstancedBufferAttribute(matrixEFOpacityClip, 4));
   geometry.setAttribute("aRasterTextureSlot", new THREE.InstancedBufferAttribute(slots, 1));
   geometry.setAttribute(THREE_RASTER_TEXTURE_BATCH_INDEX_ATTRIBUTE, new THREE.InstancedBufferAttribute(indices, 1));
   if (pages) geometry.setAttribute("aPageIndex", new THREE.InstancedBufferAttribute(pages, 1));
+  if (clips) geometry.setAttribute(VECTOR_CLIP_INSTANCE_ATTRIBUTE, new THREE.InstancedBufferAttribute(clips, 1));
   geometry.instanceCount = count;
   return geometry;
 }

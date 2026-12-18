@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import * as THREE from "three";
+import { TSL, WGSLNodeBuilder } from "three/webgpu";
 
 const hooks = registerHooks({ resolve(specifier, context, next) {
   return next(context.parentURL?.includes("/src/") && /^\.\.?\//.test(specifier) && !/\.[a-z0-9]+$/i.test(specifier)
@@ -53,22 +54,7 @@ try {
 
   // Plain (uncomposited) scene.
   {
-    const scene = createEmptyVectorScene();
-    scene.pageCount = 1;
-    scene.pageRects = new Float32Array([0, 0, 400, 400]);
-    scene.gradientFillPathCount = 1;
-    scene.clipPaths = [rectangle(0, 0, 400, 400), rectangle(10, 10, 300, 300)];
-    scene.optionalContent = { groups: [], conditions: [{ kind: "constant", value: true }], order: [], radioGroups: [] };
-    scene.rasterLayers = Array.from({ length: 24 }, (_, index) => index === 22 ? monochrome(index) : image(index));
-    scene.drawRuns = [
-      { kind: "raster", first: 0, count: 3, clipIndex: 0 },
-      { kind: "raster", first: 3, count: 2, clipIndex: 1, optionalContent: 0 },
-      { kind: "gradient-fill", first: 0, count: 1 },
-      { kind: "raster", first: 5, count: 1, blendMode: "Multiply" },
-      { kind: "raster", first: 6, count: 16 },
-      { kind: "raster", first: 22, count: 1 },
-      { kind: "raster", first: 23, count: 1 }
-    ];
+    const scene = plainScene(createEmptyVectorScene);
     const plan = new ThreeVectorDrawPlan(scene);
     const layer = new ThreeMaterialRasterLayer(scene, { materialBackend: "webgl", drawPlan: plan, pageBackground: [1, 1, 1, 1] });
     const gradient = new THREE.Mesh();
@@ -244,23 +230,146 @@ try {
     layer.dispose();
   }
 
-  // WebGPU and plan-less layers keep one draw per image.
-  for (const [materialBackend, withPlan] of [["webgpu", true], ["webgl", false]]) {
+  // WebGPU batches the same images with node materials. Page tables read in
+  // the vertex stage, so the 16 guaranteed fragment textures hold 14 images.
+  assert.equal(batches.threeRasterTextureBatchLimit(true, true), RASTER_BATCH_TEXTURES);
+  {
+    const scene = plainScene(createEmptyVectorScene);
+    const layer = new ThreeMaterialRasterLayer(scene, { materialBackend: "webgpu", webGpu,
+      drawPlan: new ThreeVectorDrawPlan(scene), pageBackground: [1, 1, 1, 1] });
+    const originals = [...layer.rasterEntries];
+    layer.setVisible(true);
+    layer.setTextureResidency(true);
+    layer.updateFrame(view, viewport);
+    let meshes = textureBatches(layer);
+    assert.deepEqual(meshes.map(mesh => instanceValues(mesh, "aRasterIndex")), [[0, 1, 2, 3, 4], range(6, 14), [20, 21]],
+      "WebGPU batches exactly the images WebGL does");
+    assert(meshes.every(mesh => mesh.material.isNodeMaterial));
+    for (const item of [0, 6, 20]) assert.equal(originals[item].mesh.parent, null);
+    assert.deepEqual(instanceValues(meshes[0], "aVectorClipIndex"), [1, 1, 1, 2, 2],
+      "the node clip stream carries each image's clip root, offset by one");
+    assert.deepEqual(instanceValues(meshes[1], "aVectorClipIndex"), Array(14).fill(0), "unclipped images read zero");
+    const entries = layer.textureBatches;
+    const slots = instanceValues(meshes[1], "aRasterTextureSlot");
+    const sampled = entries[1].material.webGpuState.textures();
+    assert.equal(sampled.length, 14);
+    for (let row = 0; row < 14; row++) assert.equal(sampled[slots[row]], originals[6 + row].texture);
+    assert.deepEqual(entries.map(entry => entry.material.webGpuState.textures().length), [8, 14, 2],
+      "small batches take smaller programs");
+    assert.equal(entries[0].material.webGpuState.textures()[7], originals[0].texture, "unused slots repeat the first image");
+    assert.deepEqual(entries.map(entry => entry.material.webGpuState.zoomUniform.value), [2, 2, 2]);
+    layer.setLocalToClipTransform(new THREE.Matrix4());
+    assert(entries.every(entry => entry.material.webGpuState.useLocalToClipUniform.value === 1));
+    layer.setScreenSpaceTransform();
+    assert(entries.every(entry => entry.material.webGpuState.useLocalToClipUniform.value === 0));
+    layer.updateFrame({ ...view, zoom: 3 }, viewport);
+    assert.deepEqual(entries.map(entry => entry.material.webGpuState.zoomUniform.value), [3, 3, 3]);
+
+    // Real NodeBuilder output: one binding per slot, explicit derivatives and the instance clip.
+    const built = buildWgsl(meshes[1]);
+    assert.match(built.vertexShader, /aRasterMatrixABCD/);
+    assert.match(built.vertexShader, /aRasterEFOpacityClip/);
+    assert.match(built.vertexShader, /1\.0 - corner01\.y/, "the single-image placement");
+    const fragment = built.fragmentShader;
+    assert.equal((fragment.match(/: texture_2d<f32>;/g) ?? []).length, 15, "fourteen images and the clip store");
+    assert.equal((fragment.match(/: sampler;/g) ?? []).length, 14);
+    assert.match(fragment, /let dx = dpdx\(uv\); let dy = dpdy\(uv\);/);
+    assert.equal((fragment.match(/textureSampleGrad\(t\d+, s\d+, uv, dx, dy\)/g) ?? []).length, 14);
+    assert.match(fragment, /heprRasterFragment\w*\(\s*heprThreeRasterBatchSample\(/,
+      "sampling runs before the shared paint helper can discard");
+    assert.match(fragment, /fn heprVectorClipAA\s*\(/);
+    assert.match(fragment, /heprRasterClipRectSamples\(/, "tile/page clips stay solid, as for single images");
+    assert.match(built.vertexShader, /aVectorClipIndex/, "each instance's clip root reaches the fragment stage");
+    assert.match(fragment, /@interpolate\(\s*flat\s*\)/);
+    const single = buildWgsl(meshes[2]).fragmentShader;
+    assert.equal((single.match(/textureSampleGrad\(t\d+, s\d+, uv, dx, dy\)/g) ?? []).length, 2);
+
+    // Compositor spans copy the clip stream with the rest of the instance data.
+    const compositor = new ThreePaintCompositor("webgpu", webGpu);
+    const host = { autoClear: false, draws: [], setRenderTarget() {}, setScissorTest() {},
+      render(internal, camera) {
+        for (const mesh of [...internal.children].sort((a, b) => a.renderOrder - b.renderOrder)) {
+          mesh.onBeforeRender(this, internal, camera, mesh.geometry, mesh.material, null);
+          this.draws.push({ ids: instanceValues(mesh, "aRasterIndex"), clips: instanceValues(mesh, "aVectorClipIndex") });
+          mesh.onAfterRender(this, internal, camera, mesh.geometry, mesh.material, null);
+        }
+      } };
+    compositor.renderer = host;
+    const target = new THREE.RenderTarget(8, 8);
+    compositor.collect([layer.group]);
+    compositor.draw([{ kind: "raster", first: 2, count: 1 }, { kind: "raster", first: 3, count: 2 }], target, false);
+    compositor.flush(target);
+    assert.deepEqual(host.draws, [{ ids: [2, 3, 4], clips: [1, 2, 2] }]);
+    compositor.dispose();
+
+    // Refinement retargets the slot; teardown releases the images and each program once.
+    const refined = { ...scene.rasterLayers[6], data: image(41).data };
+    const refinement = layer.prepareRasterLayerUpdates(new Map([[6, refined]]));
+    refinement.commit(); refinement.dispose();
+    meshes = textureBatches(layer);
+    assert.equal(entries[1].material.webGpuState.textures()[slots[0]], originals[6].texture);
+    const releases = meshes.map(mesh => countDisposals(mesh.material));
+    layer.setTextureResidency(false);
+    assert.equal(textureBatches(layer).length, 0);
+    assert(entries.every(entry => entry.material.webGpuState.textures().every(texture => !originals.some(image => image.texture === texture))),
+      "kept materials hold no image");
+    layer.dispose();
+    assert.deepEqual(releases.map(count => count()), [1, 1, 1]);
+  }
+
+  // Plan-less layers keep one draw per image.
+  {
     const scene = createEmptyVectorScene();
     scene.pageCount = 1;
     scene.pageRects = new Float32Array([0, 0, 400, 400]);
     scene.rasterLayers = Array.from({ length: 4 }, (_, index) => image(index));
     scene.drawRuns = [{ kind: "raster", first: 0, count: 4 }];
-    const layer = new ThreeMaterialRasterLayer(scene, { materialBackend, webGpu, pageBackground: [1, 1, 1, 1],
-      ...(withPlan ? { drawPlan: new ThreeVectorDrawPlan(scene) } : {}) });
+    const layer = new ThreeMaterialRasterLayer(scene, { materialBackend: "webgl", pageBackground: [1, 1, 1, 1] });
     layer.setVisible(true);
     layer.setTextureResidency(true);
     layer.updateFrame(view, viewport);
     assert.equal(textureBatches(layer).length, 0);
     layer.dispose();
   }
-  console.log("Three raster texture batches passed: grouping, limits, paint order, visibility, replanning, replacements, compositor subsets and residency.");
+  console.log("Three raster texture batches passed: grouping, limits, paint order, visibility, replanning, replacements, compositor subsets, residency and WebGPU node batches.");
 } finally { hooks.deregister(); }
+
+function plainScene(createEmptyVectorScene) {
+  const scene = createEmptyVectorScene();
+  scene.pageCount = 1;
+  scene.pageRects = new Float32Array([0, 0, 400, 400]);
+  scene.gradientFillPathCount = 1;
+  scene.clipPaths = [rectangle(0, 0, 400, 400), rectangle(10, 10, 300, 300)];
+  scene.optionalContent = { groups: [], conditions: [{ kind: "constant", value: true }], order: [], radioGroups: [] };
+  scene.rasterLayers = Array.from({ length: 24 }, (_, index) => index === 22 ? monochrome(index) : image(index));
+  scene.drawRuns = [
+    { kind: "raster", first: 0, count: 3, clipIndex: 0 },
+    { kind: "raster", first: 3, count: 2, clipIndex: 1, optionalContent: 0 },
+    { kind: "gradient-fill", first: 0, count: 1 },
+    { kind: "raster", first: 5, count: 1, blendMode: "Multiply" },
+    { kind: "raster", first: 6, count: 16 },
+    { kind: "raster", first: 22, count: 1 },
+    { kind: "raster", first: 23, count: 1 }
+  ];
+  return scene;
+}
+
+function buildWgsl(mesh) {
+  // Shader generation needs neither a GPU device nor a browser.
+  const renderer = {
+    contextNode: TSL.context({}), library: { fromMaterial: value => value },
+    getRenderTarget: () => null, getMRT: () => null,
+    backend: { compatibilityMode: false, utils: { getTextureSampleData: () => ({ primarySamples: 1 }) },
+      capabilities: { getUniformBufferLimit: () => 65536 } },
+    hasFeature: () => false, hasCompatibility: () => false,
+    coordinateSystem: THREE.WebGPUCoordinateSystem,
+    debug: { diagnostics: { keywords: false } }
+  };
+  const builder = new WGSLNodeBuilder(mesh, renderer);
+  builder.scene = new THREE.Scene();
+  builder.camera = new THREE.PerspectiveCamera();
+  return builder.build();
+}
 
 function samplerCount(mesh) {
   return Object.keys(mesh.material.uniforms).filter(name => name.startsWith("uRasterBatchTex")).length;

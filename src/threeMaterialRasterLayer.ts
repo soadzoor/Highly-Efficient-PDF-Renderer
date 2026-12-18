@@ -2,7 +2,8 @@ import { buildRasterRepeatInstances, validateRasterRepeat, type RasterRepeat } f
 import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMaterialBackend";
 import { bindRawPageTransform, type ThreePageTransforms } from "./threePageTransforms";
 import { createThreeMultiplyMaterial } from "./threeVectorMultiply";
-import { acquireThreeVectorClipTexture, initializeThreeVectorClip, createThreeVectorClipMaterial } from "./threeVectorClips";
+import { acquireThreeVectorClipTexture, initializeThreeVectorClip, createThreeVectorClipMaterial,
+  createThreeInstanceVectorClipMaterial } from "./threeVectorClips";
 import * as THREE from "three";
 import { createDefaultOptionalContentSnapshot, type OptionalContentSnapshot } from "./optionalContent";
 import { ScenePaintVisibility } from "./scenePaintVisibility";
@@ -93,9 +94,18 @@ interface ResidentRasterLayerEntry extends RasterLayerEntry {
   textureBatched?: boolean;
 }
 
+/** A pooled batch program of either backend. */
+interface RasterTextureBatchMaterial {
+  material: THREE.Material;
+  setTextures(textures: readonly THREE.Texture[] | null): void;
+  /** WebGPU node uniforms; WebGL batches share the layer's uniform objects. */
+  webGpuState?: { zoomUniform: { value: number }; useLocalToClipUniform: { value: number } };
+}
+
 /** Images that draw consecutively, as one instanced draw sampling several textures. */
 interface RasterTextureBatchEntry {
-  mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.RawShaderMaterial>;
+  mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.Material>;
+  material: RasterTextureBatchMaterial;
   items: number[];
   textures: THREE.Texture[];
   /** Each item's texture slot. */
@@ -205,7 +215,7 @@ export class ThreeMaterialRasterLayer {
    * By sampler count, kept for reuse: disposing every material of a program
    * releases it, and the next rebuild would compile it again.
    */
-  private readonly textureBatchMaterials = new Map<number, THREE.RawShaderMaterial[]>();
+  private readonly textureBatchMaterials = new Map<number, RasterTextureBatchMaterial[]>();
   /** How many materials of each pool the current batches use. */
   private readonly textureBatchMaterialsUsed = new Map<number, number>();
   private textureBatchesDirty = true;
@@ -708,6 +718,9 @@ export class ThreeMaterialRasterLayer {
         }
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.zoomUniform.value = this.zoomUniform.value;
+    }
   }
 
   private updateRasterResolution(): void {
@@ -759,6 +772,9 @@ export class ThreeMaterialRasterLayer {
         entry.webGpuState.useLocalToClipUniform.value = 0;
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.useLocalToClipUniform.value = 0;
+    }
   }
 
   setLocalToClipTransform(localToClip: THREE.Matrix4): void {
@@ -769,12 +785,15 @@ export class ThreeMaterialRasterLayer {
         entry.webGpuState.useLocalToClipUniform.value = 1;
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.useLocalToClipUniform.value = 1;
+    }
   }
 
   dispose(): void {
     this.disposed = true;
     this.destroyTextureBatches();
-    for (const materials of this.textureBatchMaterials.values()) for (const material of materials) material.dispose();
+    for (const materials of this.textureBatchMaterials.values()) for (const entry of materials) entry.material.dispose();
     this.textureBatchMaterials.clear();
     this.resourceCache.clear();
     this.compression.dispose();
@@ -1094,7 +1113,7 @@ export class ThreeMaterialRasterLayer {
     for (const batch of this.textureBatches) {
       batch.mesh.removeFromParent();
       batch.mesh.geometry.dispose();
-      setThreeRasterTextureBatchTextures(batch.mesh.material, null);
+      batch.material.setTextures(null);
       for (const item of batch.items) {
         const entry = this.rasterEntries[item];
         if (!entry?.textureBatched) continue;
@@ -1121,7 +1140,7 @@ export class ThreeMaterialRasterLayer {
     if (batch.textures[slot] !== previous ||
         batch.slots.some((other, index) => other === slot && batch.items[index] !== item)) return false;
     batch.textures[slot] = this.rasterEntries[item].texture;
-    setThreeRasterTextureBatchTextures(batch.mesh.material, batch.textures);
+    batch.material.setTextures(batch.textures);
     return true;
   }
 
@@ -1139,11 +1158,11 @@ export class ThreeMaterialRasterLayer {
    * draws, as native WebGL does. Batches stay within one compositor span, so
    * paint order and effect boundaries are unchanged; images it cannot sample
    * this way (monochrome, compressed, tiled, repeated or blended) draw on
-   * their own between batches. WebGPU keeps one draw per image.
+   * their own between batches. Both backends batch the same images.
    */
   private syncTextureBatches(): void {
     const plan = this.drawPlan, runs = this.drawRuns;
-    if (!plan || !runs || !this.rasterRunIndices || this.materialBackend !== "webgl" || this.textureBatchingUnavailable) return;
+    if (!plan || !runs || !this.rasterRunIndices || this.textureBatchingUnavailable) return;
     if (!this.textureBatchesDirty && plan.version === this.textureBatchPlanVersion) return;
     this.destroyTextureBatches();
     this.textureBatchesDirty = false;
@@ -1153,7 +1172,7 @@ export class ThreeMaterialRasterLayer {
     if (!this.rasterTextureResidencyEnabled || (segments && !plan.spanOrdered)) return;
     const profile = getThreeRenderPerformance();
     profile?.beginSection("three.rasterTextureBatchRebuild");
-    const limit = threeRasterTextureBatchLimit(!!this.pageTransforms);
+    const limit = this.textureBatchLimit();
     const pending: number[] = [];
     const flush = (): void => {
       if (pending.length > 1) {
@@ -1202,34 +1221,39 @@ export class ThreeMaterialRasterLayer {
     return info.mode === 0 && !info.compressionFormat && info.uvScale[0] === 1 && info.uvScale[1] === 1 ? "batch" : "single";
   }
 
+  private textureBatchLimit(): number {
+    return threeRasterTextureBatchLimit(!!this.pageTransforms, this.materialBackend === "webgpu");
+  }
+
   private addTextureBatch(batch: ThreeRasterTextureBatch<number>, plan: ThreeVectorDrawPlan): void {
+    const webGpu = this.materialBackend === "webgpu";
     const geometry = createThreeRasterTextureBatchGeometry(batch.items.map((item, index) => {
       const source = this.rasterEntries[item].image!.source;
       return { rasterIndex: item, matrix: normalizeRasterMatrix(source.matrix), opacity: source.opacity ?? 1,
         clipIndex: this.vectorClipIndices[item] ?? -1, slot: batch.slots[index],
         pageIndex: this.pageTransforms?.page("raster", item).page };
-    }), !!this.pageTransforms);
-    const slots = threeRasterTextureBatchSlots(batch.textures.length, threeRasterTextureBatchLimit(!!this.pageTransforms));
+    }), !!this.pageTransforms, webGpu);
+    const slots = threeRasterTextureBatchSlots(batch.textures.length, this.textureBatchLimit());
     let pool = this.textureBatchMaterials.get(slots);
     if (!pool) this.textureBatchMaterials.set(slots, pool = []);
     const used = this.textureBatchMaterialsUsed.get(slots) ?? 0;
     let material = pool[used];
     if (!material) {
       try {
-        material = createThreeRasterTextureBatchMaterial(slots, {
-          viewport: this.viewportUniform, cameraCenter: this.cameraCenterUniform, zoom: this.zoomUniform,
-          useLocalToClip: this.useLocalToClipUniform, localToClip: this.localToClipUniform });
-        bindRawPageTransform(material, this.pageTransforms ? { table: this.pageTransforms } : undefined);
-        initializeThreeVectorClip(material, this.vectorClipTexture);
+        material = webGpu ? this.createWebGpuTextureBatchMaterial(slots) : this.createWebGlTextureBatchMaterial(slots);
       } catch (error) {
-        geometry.dispose(); material?.dispose();
+        geometry.dispose();
         throw error;
       }
       pool.push(material);
     }
     this.textureBatchMaterialsUsed.set(slots, used + 1);
-    setThreeRasterTextureBatchTextures(material, batch.textures);
-    const mesh = new THREE.Mesh(geometry, material);
+    material.setTextures(batch.textures);
+    if (material.webGpuState) {
+      material.webGpuState.zoomUniform.value = this.zoomUniform.value;
+      material.webGpuState.useLocalToClipUniform.value = this.useLocalToClipUniform.value;
+    }
+    const mesh = new THREE.Mesh(geometry, material.material);
     mesh.frustumCulled = false;
     mesh.renderOrder = this.rasterRenderOrder(batch.items[0]) ?? this.rasterEntries[batch.items[0]].mesh.renderOrder;
     // Paint ordering treats the batch as its first image; the compositor
@@ -1246,9 +1270,40 @@ export class ThreeMaterialRasterLayer {
       image.textureBatched = true;
       image.mesh.removeFromParent();
     }
-    const entry: RasterTextureBatchEntry = { mesh, items: batch.items, textures: [...batch.textures], slots: batch.slots };
+    const entry: RasterTextureBatchEntry = { mesh, material, items: batch.items, textures: [...batch.textures], slots: batch.slots };
     this.textureBatches.push(entry);
     for (const item of batch.items) this.textureBatchByItem.set(item, entry);
+  }
+
+  private createWebGlTextureBatchMaterial(slots: number): RasterTextureBatchMaterial {
+    const material = createThreeRasterTextureBatchMaterial(slots, {
+      viewport: this.viewportUniform, cameraCenter: this.cameraCenterUniform, zoom: this.zoomUniform,
+      useLocalToClip: this.useLocalToClipUniform, localToClip: this.localToClipUniform });
+    try {
+      bindRawPageTransform(material, this.pageTransforms ? { table: this.pageTransforms } : undefined);
+      initializeThreeVectorClip(material, this.vectorClipTexture);
+    } catch (error) {
+      material.dispose();
+      throw error;
+    }
+    return { material, setTextures: textures => setThreeRasterTextureBatchTextures(material, textures) };
+  }
+
+  /** Each instance reads its clip root from the batch's clip stream, as the WebGL program does. */
+  private createWebGpuTextureBatchMaterial(slots: number): RasterTextureBatchMaterial {
+    const state = requireThreeWebGpuBackend(this.webGpu).createThreeWebGpuRasterTextureBatchMaterial({
+      textureSlots: slots, colorCompositing: this.colorCompositing,
+      pageBinding: this.pageTransforms ? { table: this.pageTransforms } : undefined,
+      viewport: this.viewportUniform, cameraCenter: this.cameraCenterUniform, localToClip: this.localToClipUniform });
+    try {
+      initializeThreeVectorClip(state.material, this.vectorClipTexture);
+      const material = createThreeInstanceVectorClipMaterial(state.material);
+      state.material.dispose();
+      return { material, setTextures: state.setTextures, webGpuState: state };
+    } catch (error) {
+      state.material.dispose();
+      throw error;
+    }
   }
 
   /** Stage geometry/material changes before an update can change the active image. */

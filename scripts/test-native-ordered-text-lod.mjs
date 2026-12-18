@@ -260,6 +260,94 @@ try {
     if (groupedReference) assert.deepEqual(ids, groupedReference, "both backends submit the same compositor instances");
     else groupedReference = ids;
   }
+  // Soft-mask contents are not page paints, so the plan never batches them.
+  // Their canonical text still draws the coarse selection, as in Three.js.
+  {
+    const ids = Uint32Array.of(0, 1, 5, 9, 2);
+    const data = { exactInstanceCount: 8, coarseInstanceCount: 2, combinedInstanceCount: 10,
+      runs: [{ exactStart: 3, exactCount: 2, coarseIndex: 1 }, { exactStart: 6, exactCount: 2, coarseIndex: 0 }] };
+    const textScene = { drawRuns: [{ kind: "text", first: 0, count: 5 }, { kind: "text", first: 5, count: 3 }] };
+    const lod = new OrderedTextLodSelection(textScene, data);
+    lod.update({ instanceIds: ids, changed: true });
+    const take = (first, count) => { const r = lod.canonicalRange(first, count); return Array.from(lod.canonicalIds.subarray(r.start, r.start + r.count)); };
+    assert.deepEqual(Array.from(lod.canonicalIds), [], "the glyph-order copy is built only when a canonical paint asks");
+    assert.deepEqual(take(0, 5), [0, 1, 2, 9], "a paint takes its exact glyphs and the coarse runs starting in it, in glyph order");
+    assert.deepEqual(take(5, 3), [5], "the next paint, whose coarse run is not selected");
+    assert.deepEqual(take(3, 2), [9], "one object of a run holds the coarse run starting in it");
+    assert.deepEqual(take(1, 1), [1]);
+    assert.deepEqual(take(0, 8), [0, 1, 2, 9, 5], "merged paints form one range");
+    assert.deepEqual(take(4, 1), [], "a coarse run belongs to the object holding its first glyph");
+    lod.update({ instanceIds: Uint32Array.of(0, 1, 2, 3, 4, 8), changed: true });
+    assert.deepEqual(take(0, 8), [0, 1, 2, 3, 4, 8], "a new selection rebuilds the glyph-order copy");
+  }
+  const masked = { ...scene, paintGraph: { roots: [drawNode(1), { kind: "group", alpha: 1, isolated: true, knockout: false,
+    blendMode: "Normal", softMask: { subtype: "Alpha", children: [drawNode(0)] }, children: [drawNode(2)] }] } };
+  let maskedReference;
+  for (const [backend, Renderer] of [["WebGL", WebGlPdfRenderer], ["WebGPU", WebGpuPdfRenderer]]) {
+    const runtime = new TextLodRuntime(build), selection = new OrderedTextLodSelection(masked, build.data);
+    const plan = new VectorOrderedBatches(masked, null), calls = [], uploads = [];
+    const maskedCuller = new VectorDrawRunCuller(masked);
+    maskedCuller.includeTextLod(build.data);
+    let pipeline, camera;
+    const pass = { setPipeline(value) { pipeline = value; }, setBindGroup() {},
+      draw(_vertices, drawCount, _firstVertex, first) { calls.push([pipeline, first, drawCount]); } };
+    const compositor = { firstUnit: 100, paintPlanReused: true, paintPlanOperations: 0,
+      render(compositedScene, ...args) {
+        const drawSpan = args.find(arg => typeof arg === "function"), visible = args[args.indexOf(drawSpan) + 1];
+        compositeScenePaintGraph(compositedScene, { acquire: () => ({}), release() {}, clear() {}, copy() {}, pass() {},
+          draw(runs, _destination, shapeOnly) {
+            if (drawSpan.length === 3) drawSpan(runs, pass, shapeOnly); else drawSpan(runs, shapeOnly);
+          } }, {}, visible, null);
+      } };
+    const textIdBuffer = {}, cameraUniformBuffer = {};
+    const instance = Object.assign(Object.create(Renderer.prototype), {
+      scene: masked, textInstanceCount: count, textLodRuntime: runtime, orderedTextLod: selection,
+      textLodGpuActive: true, textLodMode: "auto", orderedBatches: plan, orderedRunCuller: maskedCuller,
+      runLookup: buildCanonicalRunLookup(masked), paintCompositor: compositor,
+      canvas: { width: 1000,height: 600 }, cameraCenterX: 250,cameraCenterY: 120,zoom: .02,
+      rasterRenderingEnabled: false, strokeRenderingEnabled: false, textRenderingEnabled: true, fillRenderingEnabled: true,
+      optionalContentVisibility: createDefaultOptionalContentSnapshot(masked), orderedCullingBounds: null,
+      textInstanceIdBuffer: textIdBuffer, selectedTextInstanceIdBuffer: textIdBuffer, selectedTextInstanceIds: new Float32Array(0),
+      cameraUniformBuffer, orderedInstanceBuffer: {}, vectorClipBindGroups: [{}], frameDrawCalls: 0,
+      fillPipeline: "fill",textPipeline: "text",fillBindGroup: {},textBindGroup: {},vectorOverrideColor: [0,0,0],vectorOverrideOpacity: 0,
+      gl: { ARRAY_BUFFER: 1, bindBuffer(_target, buffer) { this.bound = buffer; },
+        bufferData(_target, data) { if (this.bound === textIdBuffer) uploads.push(Array.from(data)); } },
+      gpuDevice: { queue: { writeBuffer(buffer, _offset, data) {
+        if (buffer === textIdBuffer) uploads.push(Array.from(data));
+        if (buffer === cameraUniformBuffer) camera = Array.from(data);
+      } } },
+      drawPageBackgroundContentIntoPass() {},
+      drawFilledPaths(_w,_h,_x,_y,_z,first,drawCount) { calls.push(["fill",first,drawCount]); },
+      drawTextInstances(_w,_h,_x,_y,_z,_projection,range,canonical) { calls.push([canonical ? "canonical-text" : "text",range.start,range.count]); }
+    });
+    const render = () => {
+      calls.length = 0;
+      if (backend === "WebGL") instance.drawSourceOrderedFrame(1000,600,250,120,instance.zoom,null);
+      else {
+        instance.updateCameraUniforms(1000,600,250,120,instance.zoom);
+        instance.drawSourceOrderedContentIntoPass(pass);
+      }
+    };
+    render();
+    const maskRange = selection.canonicalRange(0, 17);
+    const maskIds = Array.from(selection.canonicalIds.subarray(maskRange.start, maskRange.start + maskRange.count));
+    assert(maskIds.length > 0 && maskIds.length < 17, `${backend}: the soft mask's text is simplified`);
+    assert(maskIds.every(id => id >= build.data.exactInstanceCount), `${backend}: its baseline draws as one coarse run`);
+    const maskDraw = backend === "WebGL" ? ["canonical-text", maskRange.start, maskRange.count] : ["text", maskRange.start, maskRange.count];
+    assert.deepEqual(calls.filter(c => c[0] !== "fill" && c[1] === maskRange.start && c[2] === maskRange.count), [maskDraw],
+      `${backend}: the mask contents draw their slice of the glyph-order selection`);
+    assert.equal(uploads.length, 1, `${backend}: the glyph-order selection is uploaded once`);
+    assert.deepEqual(uploads[0], Array.from(selection.canonicalIds));
+    if (backend === "WebGPU") assert.equal(camera[11], 1, "WebGPU canonical text reads its IDs through the selection");
+    if (maskedReference) assert.deepEqual(maskIds, maskedReference, "both backends draw the same mask glyphs");
+    else maskedReference = maskIds;
+    render();
+    assert.equal(uploads.length, 1, `${backend}: an unchanged selection reuses the upload`);
+    instance.textLodMode = "off"; runtime.setMode("off"); render();
+    assert(calls.some(c => c[0] !== "fill" && c[1] === 0 && c[2] === 17 && c[0] !== "canonical-text"),
+      `${backend}: with text LOD off the mask draws its exact glyphs`);
+    if (backend === "WebGPU") assert.equal(camera[11], 0, "exact canonical text reads glyph IDs directly");
+  }
   assert.deepEqual(scene, canonical, "rendering preserves canonical geometry, clips, layers and paint order");
   for (const file of ["webGlPdfRenderer.ts","webGpuPdfRenderer.ts"]) {
     const source = await readFile(new URL(`../src/${file}`, import.meta.url), "utf8");

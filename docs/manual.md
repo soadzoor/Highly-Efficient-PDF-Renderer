@@ -1498,14 +1498,27 @@ instances, and `rasterTextureBatchInstances` counts those using texture batches.
 Atlas storage retains independent mip chains and reuses them during camera
 motion. Images fall back to individual draws if batch resources are unavailable.
 
-The Three.js WebGL integration uses the same texture batches for whole images
-that paint consecutively in the shared paint plan: up to fourteen textures
-(thirteen with shared page transforms) and 512 images per draw, each with its
-own clip root. A batch is an ordinary Three mesh at its first image's paint
-position and never crosses a compositor span, a vector paint or a blend mode.
-Small batches use programs with one, two, four or eight samplers, so they do not
-bind unused texture units. Monochrome, compressed, tiled, repeated and blended
-images draw on their own, and WebGPU keeps one draw per image. Refined pixels at
+Native WebGPU uses the same texture batches for whole images that paint
+consecutively: up to fourteen textures and 512 images per draw, each with its
+own clip root, opacity and linear or nearest filtering. Devices that sample
+fewer than sixteen textures per shader stage get correspondingly smaller
+batches, always leaving one for the clip store. Batches end at vector paints,
+blend modes, Multiply passes and compositor spans. Monochrome, compressed,
+tiled and repeated images draw on their own. `rasterTextureBatches`
+and `rasterTextureBatchInstances` count WebGPU batches as they do in WebGL. If
+the batch pipeline cannot be created, a warning is logged and the images keep
+their own draws.
+
+Both Three.js backends use the same texture batches for whole images that
+paint consecutively in the shared paint plan: up to fourteen textures and 512
+images per draw, each with its own clip root. WebGL keeps thirteen textures with
+shared page transforms, whose tables take texture units; WebGPU reads those
+tables in the vertex stage and keeps fourteen. A batch is an ordinary Three mesh
+at its first image's paint position and never crosses a compositor span, a
+vector paint or a blend mode. Small batches use programs with one, two, four or
+eight samplers, so they do not bind unused texture units. Monochrome,
+compressed, nearest-filtered, tiled, repeated and blended images draw on their
+own. Refined pixels at
 an unchanged position update the batch's texture in place; layer visibility,
 residency, replanning and other replacements rebuild the batches on the next
 frame. `three.rasterDraws` counts image draws after batching,
