@@ -35,6 +35,8 @@ export interface SceneUpdateOptions {
  * `HeprThreePdfObject` methods instead of calling this interface directly.
  */
 export interface RendererApi {
+  /** Reuse optional shader programs or pipelines when the scene changes. */
+  setProgramRetention?(enabled: boolean): void;
   /** Select already prepared page alternatives without replacing document geometry. */
   setPageRasterVisibility?(pages: ReadonlySet<number>): void;
   /** Lifecycle timing outside the frame loop, retained in performance captures. */

@@ -181,8 +181,70 @@ try {
   assert.equal(renderer.info.memory.geometries, 1, "only the driver's owned geometry is disposed");
   geometry.dispose(); material.dispose(); unsupportedMaterial.dispose(); instanced.dispose();
   for (const target of targets) target.dispose(); renderer.dispose();
-  console.log("Three WebGL direct frame: actual renderer uploads, per-draw values, one full render, cache restoration, error recovery and borrowed lifetime passed");
+  await verifyProgramRetention();
+  console.log("Three WebGL direct frame: uploads, per-draw values, one full render, error recovery, program reuse and cleanup passed");
 } finally { hooks.deregister(); }
+
+async function verifyProgramRetention() {
+  const { buildHep, buildStrokeScene, pdfObjectGenerator, setThreeWebGLProgramRetention } = await import("../src/index.ts");
+  const { gl } = makeContext();
+  const canvas = Object.assign(new EventTarget(), { width: 128, height: 128, style: {}, setAttribute() {} });
+  gl.canvas = canvas;
+  let links = 0;
+  gl.linkProgram = () => { links++; };
+  const renderer = new THREE.WebGLRenderer({ canvas, context: gl });
+  const camera = new THREE.OrthographicCamera(-2, 2, 2, -2, 0.1, 100);
+  camera.position.z = 5;
+  const world = new THREE.Scene();
+  const previousDocument = globalThis.document;
+  globalThis.document = { createElement: () => ({ style: {}, getContext: () => null }) };
+  async function openAndClose(color) {
+    const strokes = buildStrokeScene([{ points: [[0, 0], [1, 1]], color, width: 0.1 }]);
+    const hep = await buildHep(strokes, { compression: "store", withVectorLod: false, withTextLod: false });
+    const pdf = await pdfObjectGenerator(hep, { pages: "1", vectorLod: "off", textLod: "off" });
+    try {
+      await pdf.compileForThreeRenderer(renderer, camera);
+      world.add(pdf);
+      renderer.render(world, camera);
+    } finally {
+      pdf.removeFromParent();
+      pdf.dispose();
+    }
+    assert.equal(renderer.info.memory.geometries, 0, "document geometry was released");
+    assert.equal(renderer.info.memory.textures, 0, "document textures were released");
+  }
+  try {
+    await openAndClose("red");
+    assert(links > 0);
+    assert.equal(renderer.info.programs.length, 0, "program retention defaults to off");
+    const coldLinks = links;
+    setThreeWebGLProgramRetention(renderer, true);
+    await openAndClose("blue");
+    assert.equal(links, 2 * coldLinks, "lightweight owners share the document's programs");
+    const retained = [...renderer.info.programs];
+    assert.equal(retained.length, coldLinks);
+    assert(retained.every(program => program.usedTimes === 1), "only one owner per variant survives disposal");
+    setThreeWebGLProgramRetention(renderer, true);
+    await openAndClose("green");
+    assert.equal(links, 2 * coldLinks, "a different document with the same shaders needs no fresh links");
+    assert.deepEqual(renderer.info.programs, retained);
+    canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    canvas.dispatchEvent(new Event("webglcontextrestored"));
+    await openAndClose("blue");
+    assert.equal(links, 3 * coldLinks, "a restored renderer rebuilds its program cache");
+    await openAndClose("green");
+    assert.equal(links, 3 * coldLinks, "the rebuilt programs can be reused");
+    setThreeWebGLProgramRetention(renderer, false);
+    assert.equal(renderer.info.programs.length, 0, "explicit cleanup drops the last program references");
+    await openAndClose("red");
+    assert.equal(links, 4 * coldLinks);
+    assert.equal(renderer.info.programs.length, 0);
+  } finally {
+    globalThis.document = previousDocument;
+    setThreeWebGLProgramRetention(renderer, false);
+    renderer.dispose();
+  }
+}
 
 function makeContext() {
   const constants = new Map(), names = new Map(), draws = [], operations = [], buffers = new Map(), uniforms = new Map(), vaoBuffers = new Map();

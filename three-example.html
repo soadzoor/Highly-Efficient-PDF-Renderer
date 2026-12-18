@@ -633,6 +633,10 @@
               <option value="webgpu">WebGPU</option>
             </select>
           </div>
+          <div class="number-row" title="Reuse WebGL programs and WebGPU pipelines compiled during loading to speed up later documents. Uses extra GPU memory.">
+            <label for="shader-cache-checkbox">Cache shaders</label>
+            <input id="shader-cache-checkbox" type="checkbox" checked autocomplete="off" />
+          </div>
           <div class="number-row">
             <label for="vector-lod-select">Vector LOD</label>
             <select id="vector-lod-select" aria-label="Vector LOD mode">

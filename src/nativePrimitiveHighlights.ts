@@ -108,16 +108,19 @@ export class WebGlPrimitiveHighlights {
     return 1;
   }
 
-  dispose(): void {
-    this.gl.deleteProgram(this.program);
+  /** Optionally transfer the linked program back to the renderer. */
+  dispose(retainProgram = false): WebGLProgram | null {
     this.gl.deleteBuffer(this.buffer);
     this.gl.deleteVertexArray(this.vao);
     this.gl.deleteTexture(this.clips);
+    if (retainProgram) return this.program;
+    this.gl.deleteProgram(this.program);
+    return null;
   }
 }
 
 export class WebGpuPrimitiveHighlights {
-  private readonly pipeline: any;
+  readonly pipeline: any;
   private readonly camera: any;
   private segments: any = null;
   private clips: any = null;
@@ -130,10 +133,14 @@ export class WebGpuPrimitiveHighlights {
   private clipWidth = 0;
   private clipHeight = 0;
 
-  constructor(device: any, format: string) {
+  constructor(device: any, format: string, retainedPipeline?: any) {
     this.device = device;
     const usage = (globalThis as any).GPUBufferUsage;
     this.camera = device.createBuffer({ size: 80, usage: usage.UNIFORM | usage.COPY_DST });
+    if (retainedPipeline) {
+      this.pipeline = retainedPipeline;
+      return;
+    }
     const shader = device.createShaderModule({ code: PRIMITIVE_HIGHLIGHT_WGSL });
     const stage = (globalThis as any).GPUShaderStage;
     const layout = device.createBindGroupLayout({ entries: [

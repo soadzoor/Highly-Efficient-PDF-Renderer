@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import vm from "node:vm";
+import { sourceFunction } from "./lib/sourceFunction.mjs";
 
 const mainSource = await readFile(new URL("../src/main.ts", import.meta.url), "utf8");
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
@@ -77,6 +79,11 @@ assert.doesNotMatch(textLodSelect.openingTag, /\bdisabled\b/i);
 assert.match(textLodSelect.content, /<option\s+value="auto"\s+selected>Auto<\/option>/i);
 
 for (const [name, document] of [["native", html], ["Three", threeHtml]]) {
+  const shaderCache = /<input\b[^>]*\bid=["']shader-cache-checkbox["'][^>]*>/i.exec(document);
+  assert.ok(shaderCache, `${name} viewer exposes shader caching`);
+  assert.match(document, /<label for="shader-cache-checkbox">Cache shaders<\/label>/);
+  assert.match(shaderCache[0], /type="checkbox"/);
+  assert.match(shaderCache[0], /\bchecked\b/i, `${name} viewer enables shader caching by default`);
   const scanCompression = /<input\b[^>]*\bid=["']compress-scans-checkbox["'][^>]*>/i.exec(document);
   assert.ok(scanCompression, `${name} viewer exposes GPU scan compression`);
   assert.match(scanCompression[0], /\bchecked\b/i, `${name} viewer enables GPU scan compression by default`);
@@ -87,6 +94,22 @@ for (const [name, document] of [["native", html], ["Three", threeHtml]]) {
   assert.doesNotMatch(document, /GPU compress scans\s*\(experimental\)/i,
     `${name} viewer no longer labels GPU scan compression experimental`);
 }
+
+const makeRenderer = () => ({ setProgramRetention(enabled) { this.retention = enabled; } });
+const shaderCacheCheckboxElement = { checked: true };
+const native = vm.createContext({ shaderCacheCheckboxElement, renderer: makeRenderer() });
+vm.runInContext(sourceFunction(mainSource, "syncShaderCache"), native);
+native.syncShaderCache();
+assert.equal(native.renderer.retention, true);
+shaderCacheCheckboxElement.checked = false;
+native.syncShaderCache();
+assert.equal(native.renderer.retention, false);
+native.renderer = makeRenderer();
+native.syncShaderCache();
+assert.equal(native.renderer.retention, false, "switching to native WebGPU preserves the user's opt-out");
+shaderCacheCheckboxElement.checked = true;
+native.syncShaderCache();
+assert.equal(native.renderer.retention, true);
 
 console.log("persistent viewer contract passed");
 

@@ -128,6 +128,7 @@ const metricTextureElement = document.querySelector<HTMLSpanElement>("#metric-te
 const metricGridMaxCellElement = document.querySelector<HTMLSpanElement>("#metric-grid-max-cell");
 const dropIndicator = document.querySelector<HTMLDivElement>("#drop-indicator");
 const backendSelect = document.querySelector<HTMLSelectElement>("#backend-select");
+const shaderCacheCheckbox = document.querySelector<HTMLInputElement>("#shader-cache-checkbox");
 const vectorLodSelect = document.querySelector<HTMLSelectElement>("#vector-lod-mode");
 const textLodSelect = document.querySelector<HTMLSelectElement>("#text-lod-mode");
 const minimumStrokeWidthInput = document.querySelector<HTMLInputElement>("#minimum-stroke-width-input");
@@ -179,6 +180,7 @@ if (
   !metricGridMaxCellElement ||
   !dropIndicator ||
   !backendSelect ||
+  !shaderCacheCheckbox ||
   !vectorLodSelect ||
   !textLodSelect ||
   !minimumStrokeWidthInput ||
@@ -240,6 +242,7 @@ const metricTextureTextElement = metricTextureElement;
 const metricGridMaxCellTextElement = metricGridMaxCellElement;
 const dropIndicatorElement = dropIndicator;
 const backendSelectElement = backendSelect;
+const shaderCacheCheckboxElement = shaderCacheCheckbox;
 const vectorLodSelectElement = vectorLodSelect;
 const textLodSelectElement = textLodSelect;
 const pageBackgroundColorInputElement = pageBackgroundColorInput;
@@ -683,6 +686,12 @@ async function createWebGpuRenderer(targetCanvas: HTMLCanvasElement): Promise<Re
 }
 
 renderer = createWebGlRenderer(canvasElement);
+syncShaderCache();
+shaderCacheCheckboxElement.addEventListener("change", syncShaderCache);
+
+function syncShaderCache(): void {
+  renderer.setProgramRetention?.(shaderCacheCheckboxElement.checked);
+}
 
 let readerThumbnailRenderer: ThumbnailSceneRenderer | undefined;
 readerViewport = createReaderViewport({
@@ -1265,6 +1274,7 @@ backendSwitcher = createBackendSwitcher({
   getRenderer: () => renderer,
   setRenderer: (nextRenderer) => {
     renderer = nextRenderer;
+    syncShaderCache();
     layerVisibility.rendererChanged();
     // Highlights live in renderer-owned GPU buffers; re-apply after a switch.
     renderer.setSearchHighlights?.(lastSearchHighlights);

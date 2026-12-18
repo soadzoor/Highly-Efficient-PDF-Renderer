@@ -23,10 +23,28 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
     cloneNode: () => ({ width: 0, height: 0, classList: { remove: noop } }),
     replaceWith: () => events.push("canvas installed")
   };
-  const previousRenderer = { dispose: () => events.push("previous renderer disposed") };
+  class WebGLRenderer {
+    coordinateSystem = 2000;
+    dispose() {
+      assert.equal(this.retention, false, "release the shader cache before disposing the context");
+      events.push("previous renderer disposed");
+    }
+  }
+  const previousRenderer = new WebGLRenderer();
+  previousRenderer.retention = true;
   const previousTarget = { clone: () => ({}) };
   const host = vm.createContext({
-    THREE: { UnsignedByteType: 1009, LinearSRGBColorSpace: "srgb-linear" },
+    THREE: { WebGLRenderer, UnsignedByteType: 1009, LinearSRGBColorSpace: "srgb-linear" },
+    shaderCacheCheckboxElement: { checked: true, disabled: false }, sourceLoadController: null,
+    setThreeWebGLProgramRetention(target, enabled) {
+      assert(target instanceof WebGLRenderer);
+      target.retention = enabled;
+    },
+    setThreeWebGPUPipelineRetention(target, enabled) {
+      assert.equal(target, nextRenderer);
+      assert(target._initialized);
+      target.retention = enabled;
+    },
     WebGPURenderer: class {
       constructor(options) {
         this.domElement = options.canvas;
@@ -38,6 +56,7 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
       async init() { await initialization; this._initialized = true; }
       dispose() {
         assert.equal(this._initialized, true, "Disposing an uninitialized r186 renderer retries its rejected init promise");
+        assert.equal(this.retention, false, "release the pipeline cache before disposing the device");
         events.push("next renderer disposed");
       }
     },
@@ -45,6 +64,7 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
       target.viewport = [previousCanvas.clientWidth, previousCanvas.clientHeight];
     },
     loadDiagnostics: { monitorRenderer: (target, canvas) => {
+      if (target instanceof WebGLRenderer) return;
       assert.equal(target, nextRenderer);
       assert.equal(canvas, target.domElement);
       assert.equal(target._initialized, true, "Monitor a replacement only after its device is initialized");
@@ -65,7 +85,8 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
     drawingSelection: { rendererChanged: noop }, annotationInteraction: { refresh: noop },
     requestRender: () => assert.fail("Installing the renderer must remain synchronous with installing its document")
   });
-  for (const name of ["createReplacementViewportCanvas", "createWebGpuThreeRenderer", "prepareThreeRendererBackend", "installThreeRendererBackend"]) {
+  for (const name of ["createReplacementViewportCanvas", "createWebGlThreeRenderer", "createWebGpuThreeRenderer",
+    "prepareThreeRendererBackend", "installThreeRendererBackend", "disposeThreeRenderer"]) {
     vm.runInContext(sourceFunction(source, name), host);
   }
 
@@ -84,6 +105,7 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
 
   if (outcome === "ready") {
     const prepared = await preparing;
+    assert.equal(prepared.renderer.retention, true, "apply the WebGPU preference before the staged warm-up");
     assert.equal(prepared.canvas.width, 1600);
     assert.equal(prepared.canvas.height, 1200);
     assert.equal(host.canvasElement, previousCanvas);
@@ -91,10 +113,13 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
     assert.equal(host.canvasElement, prepared.canvas);
     assert.equal(host.renderer, nextRenderer);
     assert.equal(host.activeThreeRendererBackend, "webgpu");
+    assert(!host.shaderCacheCheckboxElement.disabled);
     assert.deepEqual(events, ["internal animation stopped", "frame cancelled", "controls disposed", "previous renderer disposed", "canvas installed"]);
     prepared.canvas.replaceWith = noop;
-    const nextWebGl = { coordinateSystem: 2000, dispose: noop };
+    const nextWebGl = host.createWebGlThreeRenderer({});
+    assert.equal(nextWebGl.retention, true, "apply the WebGL preference before the staged warm-up");
     host.installThreeRendererBackend({ backend: "webgl", canvas: {}, renderer: nextWebGl }, { disposeCurrentPdfObject: false });
+    assert(!host.shaderCacheCheckboxElement.disabled);
     assert.equal(host.camera.coordinateSystem, 2000, "Switching back to WebGL restores its clip convention");
     assert.equal(host.renderer, nextWebGl);
   } else {
@@ -102,6 +127,7 @@ for (const outcome of ["ready", "cancelled", "failed"]) {
     assert.equal(host.canvasElement, previousCanvas);
     assert.equal(host.renderer, previousRenderer);
     assert.equal(host.activeThreeRendererBackend, "webgl");
+    assert.equal(previousRenderer.retention, true, "a failed switch leaves the cache intact");
     assert.deepEqual(events, outcome === "cancelled"
       ? ["internal animation stopped", "next renderer disposed"] : ["next device destroyed"]);
   }

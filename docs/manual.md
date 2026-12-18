@@ -866,6 +866,15 @@ or Fit Page for the available space. Select **Hide toolbar** to reclaim its
 screen space while keeping your reading position and zoom; use the floating
 **Show toolbar** button to bring the controls back.
 
+Both viewers enable **Settings → Cache shaders** by default. Reusing WebGL
+programs or WebGPU pipelines can speed up opening another PDF or HEP at the
+cost of extra GPU memory. The native viewer caches compositor and highlight
+shaders in addition to its main shaders. Three.js keeps
+[shaders prepared during loading](api.md#shader-warm-up-and-program-reuse)
+and reuses successful WebGL mixed-vector checks. Uncheck the box to release
+idle shaders without closing the document. Switching backends preserves your
+choice and starts a fresh cache on the new renderer if enabled.
+
 Search and selection APIs return zero-based page indexes within the composed
 subset. Page-scoped progress includes `pageIndex` / `pageCount` for that subset
 and `sourcePageIndex` / `sourcePageCount` for the original PDF.

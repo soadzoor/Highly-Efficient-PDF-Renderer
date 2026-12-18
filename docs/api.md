@@ -1528,6 +1528,7 @@ Exporting such a HEP again stores exact ownership. Transforms are runtime presen
 | `setPageBackgroundColor(r, g, b, alpha)` | Set normalized page background components. |
 | `setVectorColorOverride(r, g, b, opacity)` | Set normalized vector override components. |
 | `getVectorStrokeLodStats()` / `getTextLodStats()` | Inspect LOD statistics; may return `null` before data is available. |
+| `compileForThreeRenderer(renderer, camera, signal?)` | [Warm up shaders](#shader-warm-up-and-program-reuse) for the initial view. Returns `Promise<void>`. |
 | `prepareFrameForThreeRenderer(renderer, camera)` | Explicit preparation for advanced render pipelines; ordinary loops synchronize automatically. |
 | `dispose()` | Release owned GPU resources, textures, geometry, and event listeners. |
 
@@ -1541,6 +1542,96 @@ pdf.dispose();
 `attachControls()`, `fitToBounds()`, and `setViewState()` manage the internal
 fallback viewport. In an ordinary Three.js integration, use your application's
 camera and controls. Full method contracts: [HeprThreePdfObject](../src/threePdfObject.ts).
+
+### Shader warm-up and program reuse
+
+After loading a PDF or HEP, set the renderer size, document transform and camera
+projection for the first frame. Then call `await pdf.compileForThreeRenderer(renderer, camera)`
+once before the first draw. This optional step uses Three.js `compileAsync()` to
+prepare the selected paint and compositor shaders. WebGPU also prepares geometry
+and bindings. A renderer without `compileAsync()` does this work on first use.
+
+WebGL can still block during mixed-vector validation or on the first draw when
+`KHR_parallel_shader_compile` is unavailable. Later changes to visible pages,
+clipping or level of detail can require more programs.
+
+**The library leaves cross-document caching off by default.** Both demo
+viewers enable it under **Settings → Cache shaders**. To keep shaders prepared by
+`compileForThreeRenderer()` available after `pdf.dispose()`, enable retention
+once on the shared renderer before the first warm-up.
+
+| Renderer | Enable | Retained across documents |
+| --- | --- | --- |
+| `WebGLRenderer` | `setThreeWebGLProgramRetention(renderer, true)` | Linked programs and successful mixed-vector shader checks |
+| `WebGPURenderer` | `setThreeWebGPUPipelineRetention(renderer, true)` | Successfully compiled render pipelines and their vertex and fragment stages |
+
+WebGPU retention uses the pipeline manager in Three.js r186. Other revisions
+and renderers using the WebGL fallback keep their normal pipeline lifetimes.
+Three.js still prepares each document's geometry, textures and bindings.
+
+Different PDFs and HEPs can reuse the same shader programs. For example, two
+drawings with different line positions and colors can share a stroke shader.
+A drawing that also uses gradients may need additional programs. Retained
+shaders use extra GPU memory. Each renderer has its own cache.
+
+```ts
+import { pdfObjectGenerator, setThreeWebGLProgramRetention } from "@soadzoor/hepr/bundler";
+
+// Once at viewer setup, with your existing WebGL renderer, scene and camera.
+setThreeWebGLProgramRetention(renderer, true);
+
+async function openDrawing(url: string, signal?: AbortSignal) {
+  const pdf = await pdfObjectGenerator(url, { signal });
+  try {
+    // Apply the initial document scale and camera framing here.
+    await pdf.compileForThreeRenderer(renderer, camera, signal);
+    scene.add(pdf);
+    return pdf;
+  } catch (error) {
+    pdf.dispose();
+    throw error;
+  }
+}
+
+const pdf = await openDrawing("/drawing.hep");
+renderer.render(scene, camera);
+
+// On each close, release the document's geometry, textures and materials.
+pdf.removeFromParent();
+pdf.dispose();
+
+// At viewer teardown, after any pending warm-up has settled.
+setThreeWebGLProgramRetention(renderer, false);
+renderer.dispose();
+```
+
+For WebGPU, pass `"webgpu"` to the loader and use the matching retention
+function on the same renderer throughout its lifetime.
+
+```ts
+import { pdfObjectGenerator, setThreeWebGPUPipelineRetention } from "@soadzoor/hepr/bundler";
+
+setThreeWebGPUPipelineRetention(renderer, true);
+const pdf = await pdfObjectGenerator("/drawing.hep", {}, "webgpu");
+try {
+  await pdf.compileForThreeRenderer(renderer, camera);
+  scene.add(pdf);
+  renderer.render(scene, camera);
+} finally {
+  pdf.removeFromParent();
+  pdf.dispose();
+}
+
+// After the last document, before disposing the renderer.
+setThreeWebGPUPipelineRetention(renderer, false);
+renderer.dispose();
+```
+
+Pass the same optional `AbortSignal` to loading and warm-up. Once GPU work has
+been submitted, warm-up waits for it to finish before rejecting on cancellation.
+After WebGL context restoration, repeat warm-up to prepare fresh programs.
+Passing `false` releases HEPR's extra program or pipeline references and clears
+cached checks. Open documents can continue using their materials.
 
 ### Annotation selection and picking
 
