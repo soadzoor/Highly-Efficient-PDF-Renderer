@@ -55,7 +55,7 @@ try {
     const plan = new ThreeVectorDrawPlan(data);
     const options = { sourceScene: data,drawPlan: plan,materialBackend: backend, webGpu,colorCompositing: "display",strokeCurveEnabled: true,
       textVectorOnly: true,vectorOverride: [0,0,0,0],pageBackground: [1,1,1,1],rasterAtlasGlyphCount: data.textGlyphCount };
-    const lod = ThreeTextLodLayer.create(data, sceneRequiresPaintCompositing(data) ? "off" : mode);
+    const lod = ThreeTextLodLayer.create(data, mode);
     const payload = lod.getRenderScene();
     const text = new ThreeMaterialTextLayer(payload, options);
     lod.releaseRenderSceneReference();
@@ -306,15 +306,53 @@ try {
         Array.from({ length: 34 }, (_,i) => Math.floor(i / 2)),"Multiply keeps both exact per-glyph passes");
     } finally { object.dispose(); }
   }
-  const effects = { ...scene,paintGraph: { roots: [{ kind: "group",isolated: true,knockout: false,alpha: .5,
-    blendMode: "Normal",children: scene.drawRuns.map((_,runIndex) => ({ kind: "draw",runIndex })) }] } };
-  const effectObject = create("webgl","auto",effects);
-  try {
-    effectObject.object.setTextLodMode("auto");
-    assert.equal(effectObject.lod.hasCombinedPayload(),false,"effect scenes retain exact text");
-  } finally { effectObject.object.dispose(); }
+  // A transparency group no longer forces exact glyphs. Compositor spans draw
+  // the batches' selected exact/coarse IDs, and a span covering only some of a
+  // batch's paints keeps the coarse runs standing for those paints' glyphs.
+  // The mock host cannot composite; a standalone compositor reads the batches.
+  globalThis.HEPR_DEBUG_DISABLE_COMPOSITOR = true;
+  const { ThreePaintCompositor } = await import("../src/threePaintCompositor.ts");
+  const effects = { ...scene,paintGraph: { roots: [{ kind: "draw",runIndex: 0 },{ kind: "draw",runIndex: 1 },
+    { kind: "group",isolated: true,knockout: false,alpha: .5,blendMode: "Normal",
+      children: [2, 3].map(runIndex => ({ kind: "draw",runIndex })) }] } };
+  assert(sceneRequiresPaintCompositing(effects));
+  const textIds = geometry => Array.from({ length: geometry.instanceCount },
+    (_,i) => geometry.getAttribute("aTextInstanceIndex").getX(i));
+  for (const backend of ["webgl", "webgpu"]) for (const mode of ["auto", "off"]) {
+    const { object,lod,frame } = create(backend,mode,effects);
+    const compositor = new ThreePaintCompositor(backend,webGpu);
+    try {
+      frame();
+      if (mode === "off") { object.setTextLodMode("auto"); frame(); }
+      assert(lod.hasCombinedPayload(),`${backend}/${mode}: effect scenes build the combined text payload`);
+      const selected = object.getTextInstanceStats().rendered;
+      assert(selected > 0 && selected < count / 10,`${backend}/${mode}: effect scenes use text LOD`);
+      assert.deepEqual(drawn(object),reference,`${backend}/${mode}: effect scenes select the same IDs and clips`);
+      const grouped = textMeshes(object).find(mesh => mesh.userData.heprDrawRunIndices.includes(2));
+      assert.deepEqual(grouped.userData.heprDrawRunIndices,[2, 3],"the group's two text paints share one batch");
+      const origins = grouped.userData.heprCanonicalOrigins;
+      assert(origins,"text batches of effect scenes map coarse IDs to their glyphs");
+      compositor.collect([object.textMaterialLayer.mesh]);
+      const proxy = compositor.proxies.get(grouped), all = textIds(grouped.geometry);
+      for (const runIndex of [2, 3]) {
+        const run = effects.drawRuns[runIndex];
+        const ids = textIds(compositor.geometryForRuns(proxy,[run],0));
+        assert.deepEqual(ids,all.filter(id => origins[id] >= run.first && origins[id] < run.first + run.count),
+          `${backend}/${mode}: a partial span selects by canonical glyph`);
+        assert(ids.some(id => id >= count),`${backend}/${mode}: paint ${runIndex} keeps its coarse text in a partial span`);
+      }
+      object.setTextLodMode("off"); frame();
+      assert.equal(object.getTextInstanceStats().rendered,count);
+      compositor.collect([object.textMaterialLayer.mesh]);
+      const exact = textMeshes(object).find(mesh => mesh.userData.heprDrawRunIndices.includes(2));
+      assert.deepEqual(textIds(compositor.geometryForRuns(compositor.proxies.get(exact),[effects.drawRuns[2]],0)),
+        Array.from({ length: 483 }, (_,i) => 17 + i),`${backend}/${mode}: exact IDs keep their own glyphs in a partial span`);
+      console.log(`Three ${backend}/${mode}: a transparency group keeps ${count}→${selected} text instances and partial-span coarse text.`);
+    } finally { compositor.dispose(); object.dispose(); }
+  }
+  delete globalThis.HEPR_DEBUG_DISABLE_COMPOSITOR;
   const source = await readFile(new URL("../src/threePdfObject.ts",import.meta.url),"utf8");
-  assert.doesNotMatch(source,/ThreeTextLodLayer.create\([^\n]*drawRuns \? "off"|nextMode[^\n]*sceneData.drawRuns/,
-    "public construction and mode changes must allow ordered text LOD");
+  assert.doesNotMatch(source,/ThreeTextLodLayer.create\([^\n]*(?:drawRuns|Compositing)[^\n]*\? "off"|nextMode[^\n]*(?:sceneData.drawRuns|requiresCompositing)/,
+    "public construction and mode changes must allow ordered text LOD, also with effects");
   assert.deepEqual(scene,canonical,"LOD never modifies canonical PDF metadata or geometry");
 } finally { hooks.deregister(); }

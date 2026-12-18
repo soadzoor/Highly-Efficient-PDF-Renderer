@@ -26,7 +26,7 @@ export function composeOptionalContent(pages: readonly (SceneOptionalContent | u
       if (node.children) for (const child of node.children) pending.push(child);
     }
   };
-  for (const page of pages) {
+  for (const [pageIndex, page] of pages.entries()) {
     const offset = conditions.length;
     offsets.push(offset);
     if (!page) continue;
@@ -45,7 +45,8 @@ export function composeOptionalContent(pages: readonly (SceneOptionalContent | u
       conditions.push(condition.kind === "and" || condition.kind === "or"
         ? { kind: condition.kind, operands: condition.operands.map(index => index + offset) }
         : condition.kind === "not" ? { kind: "not", operand: condition.operand + offset }
-          : condition.kind === "group" && dropped.has(condition.groupId) ? { kind: "constant", value: true } : { ...condition });
+          : condition.kind === "group" && dropped.has(condition.groupId) ? { kind: "constant", value: true }
+          : condition.kind === "group" && groups.get(condition.groupId)?.zoom ? { ...condition, pageIndex } : { ...condition });
     }
     if (!order.length) { for (const node of page.order) order.push(node); collect(page.order); }
     for (const radio of page.radioGroups) radioGroups.set(JSON.stringify(radio), [...radio]);

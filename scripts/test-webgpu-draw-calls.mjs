@@ -147,15 +147,21 @@ try {
 
   {
     const { renderer, device, frame } = create();
+    const look = (x, y, zoom) => Object.assign(renderer, { cameraCenterX: x, cameraCenterY: y, zoom,
+      targetCameraCenterX: x, targetCameraCenterY: y, targetZoom: zoom });
+    const uploads = buffer => device.writes.filter(write => write.buffer === buffer);
     renderer.scene.pageRects = Float32Array.from({ length: 396 * 4 }, (_, i) =>
       [Math.floor(i / 4) * 20, 0, Math.floor(i / 4) * 20 + 10, 10][i % 4]);
     renderer.scene.pendingPagePreviews = Uint8Array.from({ length: 396 }, (_, i) => i === 0 ? 1 : 0);
     renderer.configurePageBackgroundResources(renderer.scene);
-    assert.equal(frame(), 5, "396 backgrounds batch into one draw alongside four content draws");
     const [batch] = renderer.pageBackgroundResources;
     assert.equal(renderer.pageBackgroundResources.length, 1);
-    assert.equal(batch.count, 396);
-    const upload = device.writes.find(write => write.buffer === batch.instanceBuffer);
+    assert.equal(batch.instanceBuffer.descriptor.size, 396 * 32, "one chunk can hold every page of the document");
+    assert.equal(uploads(batch.instanceBuffer).length, 0, "rectangles upload with the first frame that sees them");
+    look(3955, 5, 100 / 7910);
+    assert.equal(frame(), 5, "396 backgrounds batch into one draw alongside four content draws");
+    assert.equal(batch.count, 396, "a fit-all view draws every page");
+    const [upload] = uploads(batch.instanceBuffer);
     assert.equal(upload.values.length, 396 * 8);
     assert.deepEqual(upload.values.slice(0,16), [0,0,10,10,1,0,0,0, 20,0,10,10,0,0,0,0]);
     assert.deepEqual(upload.values.slice(-8), [7900,0,10,10,0,0,0,0]);
@@ -166,7 +172,7 @@ try {
     assert.match(shader, /heprPagePlaceholder\(textureSample/);
     assert.match(shader, /@interpolate\(flat\) pending/);
     assert.equal(batch.bindGroup.entries[4].resource.buffer, renderer.pagePlaceholderUniformBuffer);
-    assert.equal(device.writes.filter(write => write.buffer === renderer.pagePlaceholderUniformBuffer).length, 1,
+    assert.equal(uploads(renderer.pagePlaceholderUniformBuffer).length, 1,
       "one small uniform update animates every pending background");
     assert.doesNotMatch(shader, /uRaster\./, "background shader cannot read a per-image uniform buffer");
     assert.equal(renderer.pageBackgroundPipeline.descriptor.fragment.targets[0].blend.color.srcFactor, "one");
@@ -178,17 +184,32 @@ try {
     assert.match(rasterMain, /return color \* heprVectorClipAA\(inData\.world, uVectorClip\.x, uVectorClipTex, clipAAWidth\)/);
     assert.equal(renderer.rasterPipeline.descriptor.fragment.targets[0].blend.color.srcFactor, "one");
     assert.equal(batch.bindGroup.entries[1].resource.buffer, batch.instanceBuffer);
+
+    // Zoomed in, like native WebGL: only the pages near the view are instanced.
+    look(0, 0, 1);
+    assert.equal(frame(), 5);
+    assert.equal(batch.count, 4, "the 100 px view with its 16 px margin reaches four pages");
+    assert.deepEqual(uploads(batch.instanceBuffer).at(-1).values,
+      [0,0,10,10,1,0,0,0, 20,0,10,10,0,0,0,0, 40,0,10,10,0,0,0,0, 60,0,10,10,0,0,0,0]);
     const profiler = renderer.getPerformanceProfiler();
     profiler.start({ gpu: false });
-    for (let i = 0; i < 3; i++) { renderer.cameraCenterX += 1; renderer.zoom *= 1.1; assert.equal(frame(), 5); }
+    for (let i = 0; i < 3; i++) { look(renderer.cameraCenterX + 1, 0, renderer.zoom * 1.01); assert.equal(frame(), 5); }
     const report = profiler.stop();
     assert.equal(report.counters.pageBackgroundBatches.average, 1);
-    assert.equal(report.counters.pageBackgroundInstances.average, 396);
-    assert.equal(device.writes.filter(write => write.buffer === batch.instanceBuffer).length, 1,
-      "camera motion reuses background instance data");
+    assert.equal(report.counters.pageBackgroundInstances.average, 4, "statistics count the drawn pages");
+    assert.equal(uploads(batch.instanceBuffer).length, 2, "camera motion over the same pages reuses their upload");
+    look(200, 0, 1); frame();
+    assert.equal(batch.count, 7);
+    assert.deepEqual(uploads(batch.instanceBuffer).at(-1).values.filter((_, i) => i % 8 === 0), [140,160,180,200,220,240,260],
+      "a different page set refreshes the rectangles");
+    look(200, 1000, 1);
+    assert.equal(frame(), 4, "a view without pages issues no background draw");
+    assert.equal(uploads(batch.instanceBuffer).length, 3, "an empty set needs no upload");
+    look(200, 0, 1); frame();
+    assert.equal(batch.count, 7);
     renderer.setPageBackgroundColor(.2,.4,.6,.5);
-    assert.equal(device.writes.filter(write => write.buffer === batch.instanceBuffer).length, 1);
     assert.equal(frame(), 5);
+    assert.equal(uploads(batch.instanceBuffer).length, 4, "color changes retain instance data");
     renderer.rasterRenderingEnabled = false;
     assert.equal(frame(), 3, "disabling raster rendering hides both backgrounds and images");
     renderer.rasterRenderingEnabled = true;
@@ -199,22 +220,159 @@ try {
     renderer.scene.pageRects = Float32Array.of(0,0,1,1, 2,0,3,1, 4,0,5,1, 6,0,7,1, 8,0,9,1);
     renderer.configurePageBackgroundResources(renderer.scene);
     assert(batch.instanceBuffer.destroyed, "replacing the document releases previous geometry");
-    assert.deepEqual(renderer.pageBackgroundResources.map(resource => resource.count), [2,2,1]);
+    assert.equal(renderer.pageBackgroundResources.length, 3);
     assert(renderer.pageBackgroundResources.every(resource => resource.instanceBuffer.descriptor.size <= 64));
+    look(4.5, .5, 1);
     assert.equal(frame(), 7, "frame metrics count the bounded batches");
+    assert.deepEqual(renderer.pageBackgroundResources.map(resource => resource.count), [2,2,1]);
+    // At 10 px per unit the view spans x 6.4..19.6 with its margin: the last two pages.
+    look(13, .5, 10);
+    assert.equal(frame(), 5, "visible pages fill the first chunk; the others draw nothing");
+    assert.deepEqual(renderer.pageBackgroundResources.map(resource => resource.count), [2,0,0]);
+    assert.deepEqual(uploads(renderer.pageBackgroundResources[0].instanceBuffer).at(-1).values.filter((_, i) => i % 8 === 0), [6,8]);
     const chunks = [...renderer.pageBackgroundResources];
     renderer.scene.pageRects = Float32Array.of(NaN,0,1,1, -5,-6,-5,-8);
     renderer.configurePageBackgroundResources(renderer.scene);
     assert(chunks.every(resource => resource.instanceBuffer.destroyed));
-    assert.equal(renderer.pageBackgroundResources[0].count, 1, "invalid rectangles are skipped");
-    assert.deepEqual(device.writes.at(-1).values, [-5,-6,Math.fround(1e-6),Math.fround(1e-6),0,0,0,0],
-      "degenerate rectangle handling is preserved");
+    assert.equal(renderer.pageBackgroundResources.length, 1, "invalid rectangles are skipped");
+    look(-5, -6, 1); frame();
+    assert.equal(renderer.pageBackgroundResources[0].count, 1);
+    assert.deepEqual(uploads(renderer.pageBackgroundResources[0].instanceBuffer).at(-1).values,
+      [-5,-6,Math.fround(1e-6),Math.fround(1e-6),0,0,0,0], "degenerate rectangle handling is preserved");
     const finalBuffer = renderer.pageBackgroundResources[0].instanceBuffer;
     const texture = renderer.pageBackgroundTexture;
     const animationUniform = renderer.pagePlaceholderUniformBuffer;
     renderer.dispose(); renderer.dispose();
     assert(finalBuffer.destroyed); assert(texture.destroyed);
     assert(animationUniform.destroyed, "disposing a viewer releases its animation uniform");
+  }
+
+  {
+    // Consecutive whole images share one multi-texture draw, as in native WebGL.
+    const { renderer, device } = create();
+    const textures = Array.from({ length: 4 }, () => device.createTexture({}));
+    const image = (texture, x, { clip, monochrome = false, nearest = false } = {}) => {
+      const uniforms = new Float32Array(24);
+      uniforms.set([10, 0, 0, -10, x, 10, .5, monochrome ? 3 : 0, 0, 0, 1, 1, 0, 0, 1, 1]);
+      return { texture, uniforms, nearest, bindGroup: { image: x }, clip };
+    };
+    const images = [image(textures[0], 0), image(textures[1], 1, { nearest: true }), image(textures[0], 2),
+      image(textures[2], 3), image(textures[3], 4, { monochrome: true }), image(textures[3], 5), image(textures[2], 6)];
+    renderer.rasterLayerResources = images;
+    renderer.scene.drawRuns = [{ kind: "raster", first: 0, count: 2 }, { kind: "raster", first: 2, count: 2, clipIndex: 0 },
+      { kind: "raster", first: 4, count: 3 }, { kind: "fill", first: 0, count: 1 }, { kind: "raster", first: 0, count: 1, blendMode: "Multiply" }];
+    renderer.pageBackgroundResources = [];
+    const record = () => {
+      const draws = []; let pipeline; const groups = [];
+      renderer.drawSourceOrderedContentIntoPass({ setPipeline(value) { pipeline = value; }, setBindGroup(index, value) { groups[index] = value; },
+        setVertexBuffer() {}, draw(_vertices, instances) { draws.push({ pipeline, instances, group: groups[0] }); } });
+      return draws;
+    };
+    let draws = record();
+    const batch = renderer.rasterTextureBatchPipeline;
+    assert(batch, "the batch pipeline is created when two images can share a draw");
+    assert.deepEqual(draws.map(d => d.pipeline === batch ? `batch${d.instances}` : d.pipeline === renderer.rasterPipeline ? `image${d.group.image}` : "other"),
+      ["batch4", "image4", "batch2", "other", "other", "other"],
+      "clips and samplers do not split a batch; a monochrome image draws alone; fills and blend modes end it");
+    const [first, second] = renderer.rasterTextureBatchSlots;
+    assert.equal(first.buffer.descriptor.size, 4 * 20 * 4, "four images need only four instance records");
+    assert.equal(second.data.byteLength, 2 * 20 * 4, "the CPU cache grows with the batch too");
+    const upload = buffer => device.writes.filter(write => write.buffer === buffer);
+    assert.deepEqual(upload(first.buffer).at(-1).values.slice(0, 40),
+      [10,0,0,-10, 0,10,.5,-1, 0,0,1,1, 0,0,1,1, 0,0,0,0, 10,0,0,-10, 1,10,.5,-1, 0,0,1,1, 0,0,1,1, 1,1,0,0],
+      "instances carry the matrix, opacity, clip root, tile corners, texture slot and nearest filtering");
+    assert.deepEqual(upload(first.buffer).at(-1).values.filter((_, i) => i % 20 === 7), [-1, -1, 0, 0], "each image keeps its own clip");
+    assert.deepEqual(upload(first.buffer).at(-1).values.filter((_, i) => i % 20 === 16), [0, 1, 0, 2], "a repeated texture reuses its slot");
+    const limit = renderer.rasterTextureBatchTextureLimit;
+    assert.equal(limit, 14, "14 textures leave room for the clip store within 16 sampled textures");
+    assert.equal(first.bindGroup.entries.length, 4 + limit);
+    assert.deepEqual(first.bindGroup.entries.slice(4, 8).map(entry => entry.resource.texture),
+      [textures[0], textures[1], textures[2], textures[0]], "unused slots repeat the first texture");
+    assert.equal(first.bindGroup.entries[1].resource.buffer, first.buffer);
+    assert.equal(renderer.rasterTextureBatchPipeline.descriptor.fragment.targets[0].blend.color.srcFactor, "one");
+    assert.match(renderer.rasterTextureBatchPipeline.descriptor.fragment.module.code, /heprVectorClipAA\(inData\.world, inData\.clip,/);
+    const writes = device.writes.length, bindGroups = [first.bindGroup, second.bindGroup];
+    draws = record();
+    assert.equal(draws.filter(d => d.pipeline === batch).length, 2);
+    assert.equal(device.writes.length, writes, "unchanged batches upload nothing");
+    assert.deepEqual([first.bindGroup, second.bindGroup], bindGroups, "and keep their bindings");
+    images[3] = image(textures[1], 3);
+    record();
+    assert.notEqual(first.bindGroup, bindGroups[0], "a new texture rebinds its batch");
+    assert.equal(upload(first.buffer).at(-1).values[3 * 20 + 16], 1, "and finds its slot");
+    images[4].uniforms[7] = 0;
+    assert.equal(record()[0].instances, 7);
+    const grown = renderer.rasterTextureBatchSlots[0];
+    assert(first.buffer.destroyed, "a growing batch releases the smaller buffer");
+    assert.equal(grown.buffer.descriptor.size, 8 * 20 * 4);
+    images[4].uniforms[7] = 3;
+    assert.equal(record()[0].instances, 4);
+    assert.equal(renderer.rasterTextureBatchSlots[0], grown, "a smaller batch reuses the grown slot");
+    // A shape pass compiles the batch without paint opacity.
+    assert.doesNotMatch(renderer.getPaintShapePipeline(batch).descriptor.fragment.module.code, /\* inData\.rasterOpacity/);
+    assert.match(batch.descriptor.fragment.module.code, /\* inData\.rasterOpacity/);
+    renderer.destroyRasterLayerResources();
+    assert(grown.buffer.destroyed && second.buffer.destroyed, "scene replacement releases batch buffers");
+    assert.equal(renderer.rasterTextureBatchSlots.length, 0);
+
+    const small = create();
+    small.device.limits.maxSampledTexturesPerShaderStage = 4;
+    small.renderer.rasterLayerResources = [0, 1, 0, 2].map((texture, x) => image(textures[texture], x));
+    small.renderer.scene.drawRuns = [{ kind: "raster", first: 0, count: 4 }];
+    small.renderer.pageBackgroundResources = [];
+    const counts = [];
+    small.renderer.drawSourceOrderedContentIntoPass({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {},
+      draw(_vertices, instances) { counts.push(instances); } });
+    assert.equal(small.renderer.rasterTextureBatchTextureLimit, 2, "a smaller device limit keeps room for the clip store");
+    assert.deepEqual(counts, [3, 1], "a third distinct texture starts a new batch; a lone image draws as before");
+    const failing = create();
+    failing.device.limits.maxSampledTexturesPerShaderStage = 3;
+    failing.renderer.rasterLayerResources = images.slice(0, 2);
+    failing.renderer.scene.drawRuns = [{ kind: "raster", first: 0, count: 2 }];
+    failing.renderer.pageBackgroundResources = [];
+    const warn = console.warn, warnings = [];
+    console.warn = message => warnings.push(message);
+    let singles = 0;
+    try {
+      failing.renderer.drawSourceOrderedContentIntoPass({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() { singles++; } });
+    } finally { console.warn = warn; }
+    assert.equal(singles, 2, "without batching, images keep their own draws");
+    assert.match(warnings[0], /texture batching unavailable/);
+
+    // WebGPU can return an invalid pipeline without throwing. Never submit
+    // that pipeline, even for one frame, while waiting for the error scope.
+    for (const error of [null, new Error("invalid batch pipeline")]) {
+      const { renderer, device } = create();
+      renderer.rasterLayerResources = images.slice(0, 2);
+      renderer.scene.drawRuns = [{ kind: "raster", first: 0, count: 1 }];
+      renderer.pageBackgroundResources = [];
+      let finish, scopes = 0, frames = 0;
+      device.pushErrorScope = type => { assert.equal(type, "validation"); scopes++; };
+      device.popErrorScope = () => new Promise(resolve => { finish = resolve; });
+      renderer.requestFrame = () => { frames++; };
+      const draw = () => {
+        const counts = [];
+        renderer.drawSourceOrderedContentIntoPass({ setPipeline() {}, setBindGroup() {},
+          draw(_vertices, count) { counts.push(count); } });
+        return counts;
+      };
+      assert.deepEqual(draw(), [1]);
+      assert.equal(scopes, 0, "a lone image does not need the optional pipeline");
+      renderer.scene.drawRuns[0].count = 2;
+      assert.deepEqual(draw(), [1, 1]);
+      assert.deepEqual(draw(), [1, 1]);
+      assert.equal(scopes, 1, "pending validation is shared between frames");
+      warnings.length = 0;
+      console.warn = message => warnings.push(message);
+      try {
+        finish(error);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(draw(), error ? [1, 1] : [2]);
+        assert.equal(scopes, 1);
+        assert.equal(frames, error ? 0 : 1);
+        assert.equal(warnings.length, error ? 1 : 0);
+      } finally { console.warn = warn; }
+    }
   }
 
   {
@@ -297,7 +455,7 @@ try {
     assert.equal(report.paintOrderApproximated, true, "including a minified composite");
   }
 
-  console.log("WebGPU draw calls: direct, ordered, culled, multiply, raster strips, gradients, LOD, minify, highlights, compositing and empty frames passed.");
+  console.log("WebGPU draw calls: direct, ordered, culled, multiply, raster strips, image batches, gradients, LOD, minify, highlights, compositing and empty frames passed.");
 } finally {
   for (const [key, value] of Object.entries(globals)) {
     if (value === undefined) delete globalThis[key]; else globalThis[key] = value;

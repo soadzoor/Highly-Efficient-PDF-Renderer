@@ -364,6 +364,20 @@ try {
     try { draw(targets[0]); assert.equal(fullRenders, renders + 1, "unsupported private passes use Three's normal render path"); }
     finally { restore(); }
   }
+  // The compositor passes each batch's own list, so its meshes never join and
+  // leave a scene per batch. Only Three's full-render fallback needs them there.
+  const empty = new THREE.Scene(); empty.matrixWorldAutoUpdate = false;
+  const listed = [mesh(ordinary), mesh(other)];
+  const listStart = backend.draws.length, listRenders = fullRenders;
+  renderer.setRenderTarget(targets[0]); direct.render(empty, cameras[0], listed);
+  assert.equal(fullRenders, listRenders, "a mesh list draws through the private pass");
+  assert.deepEqual(backend.draws.slice(listStart).map(draw => draw.mesh), listed, "a mesh list keeps its order");
+  assert.equal(empty.children.length, 0); assert(listed.every(value => value.parent === null), "listed meshes stay outside the scene");
+  listed[1].frustumCulled = true;
+  renderer.setRenderTarget(targets[0]); direct.render(empty, cameras[0], listed);
+  assert.equal(fullRenders, listRenders + 1, "an unsupported list uses Three's normal render path");
+  assert.deepEqual(backend.draws.slice(listStart + 2).map(draw => draw.mesh), listed, "the fallback draws the listed meshes");
+  assert.equal(empty.children.length, 0); assert(listed.every(value => value.parent === null), "the fallback leaves the scene as it was");
   const disposals = { geometry: 0, material: 0, texture: 0, target: 0 };
   replacementGeometry.addEventListener("dispose", () => disposals.geometry++);
   replacement.material.addEventListener("dispose", () => disposals.material++);

@@ -22,5 +22,6 @@ export function pdfShapeCoverageWgsl(source: string): string {
     .replace(/\binData\.alpha\b/g, "1.0")
     .replace(/\binData\.colorAlpha\b/g, "1.0")
     .replace(/\* maskAlpha/g, "")
-    .replace(/\* uRaster\.(?:opacity|matrixB\.z)/g, "");
+    .replace(/\* uRaster\.(?:opacity|matrixB\.z)/g, "")
+    .replace(/\* inData\.rasterOpacity\b/g, "");
 }

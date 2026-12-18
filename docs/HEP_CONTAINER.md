@@ -381,7 +381,7 @@ layer: `0` selects nearest source pixels, `1` selects smooth interpolation, and
 the legacy policy. Readers validate its length and alphabet. This optional
 manifest metadata leaves the binary raster records unchanged; older readers
 ignore it and retain their previous sampling behavior. Nearest layers keep
-nearest GPU sampling and can enter native WebGL texture batches without
+nearest GPU sampling and can enter native WebGL and WebGPU texture batches without
 repacking into smooth strip/atlas batches. Packed monochrome layers retain
 packed storage with direct texel sampling.
 
@@ -616,6 +616,16 @@ The optional `manifest.scene.optionalContent` object contains `groups`,
 `id`, display `name`, `defaultVisible`, `locked`, and `usedInView` booleans. Store
 the document/artifact identity alongside a layer ID; names are not unique and
 IDs have no stability guarantee across independently converted files.
+
+For View usage controlled by PDF magnification, the group can also contain
+`zoom: { min, max? }`. The lower bound is inclusive and defaults to zero
+during conversion. The optional upper bound is exclusive. A factor of 1 is
+actual size. When composing pages, a reference to such a group carries its
+zero-based `pageIndex` so differently scaled pages can evaluate the same
+rule independently. A missing index selects the first page. These optional
+fields use the existing v9 tables. Files exported without the ranges keep
+their static defaults unless re-exported from the source PDF. Runtime layer
+overrides are local to the view.
 
 Conditions form a bounded, acyclic graph. A condition is a group reference
 `{kind:"group",groupId}`, a boolean `{kind:"constant",value}`, a negation

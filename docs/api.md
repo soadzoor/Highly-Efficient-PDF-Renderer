@@ -1259,6 +1259,7 @@ AES-256) and does not enforce its permission flags.
 | --- | --- | --- |
 | `vectorLod` | `"auto"` | Use stroke LOD for large scenes; `"off"` keeps exact strokes, `"force"` enables it below the usual threshold. |
 | `textLod` | `"auto"` | Simplify subpixel text clusters; `"off"` keeps exact glyphs. |
+| `paintOrdering` | `"auto"` | `"strict"` preserves full paint coverage margins and compositor boundaries even at thumbnail scales. |
 | `curveStrokes` | `true` | Enable curve-aware stroke joins and caps where supported. |
 | `minimumStrokeWidth` | `0` | Minimum vector stroke width in device pixels, for example `0.5`, `1` or `10`. `0` preserves source widths. Legacy `false`/`true` inputs map to `0`/`1`. |
 | `vectorOnly` | `false` | Use vector glyph geometry instead of the raster glyph atlas. |
@@ -1270,6 +1271,14 @@ AES-256) and does not enforce its permission flags.
 
 Colors accept hex strings, numbers such as `0xffffff`, or normalized RGB tuples
 such as `[1, 1, 1]`. See [rendering option types](../src/threePdfObject.ts).
+
+Use `pdfObjectGenerator(source, { paintOrdering: "strict" })` or the same
+option with `createThreePdfObject` to avoid subpixel ordering approximations.
+Native renderers accept it in `new WebGlPdfRenderer(canvas, options)` and
+`WebGpuPdfRenderer.create(canvas, options)`. Strict mode can increase draw
+counts in overviews. It still batches independent paints within a span and
+leaves text and stroke LOD unchanged. Two views of the same scene can choose
+different policies.
 
 The minimum stroke width is measured in drawing-buffer pixels, including internal
 supersampling, rather than CSS pixels. It changes display width only; canonical
@@ -1442,7 +1451,9 @@ Moving pages can cross nearly coplanar for a few frames, which would drop the
 whole document to separate rendering. While animating, call
 `pdf.setPageOverlapMode("fast")` to keep opaque pages batched regardless (such
 overlaps may z-fight and are reported by `isPaintOrderApproximated()`), and
-restore `"exact"` once the pages settle. Translucent overlaps always keep page
+restore `"exact"` once the pages settle. With `paintOrdering: "strict"`, any
+batch requiring approximate page ordering falls back to separate pages even
+in `"fast"` mode. Translucent overlaps always keep page
 order. Depth-based ordering needs depth precision: keep the camera's near plane
 close to the nearest content rather than at a tiny fixed value.
 
@@ -2140,6 +2151,23 @@ and display different layers. `getLayers()` returns detached records containing
 opaque and document-scoped; duplicate names are valid. `getLayerOrder()` exposes
 the PDF's group/label hierarchy. The original condition DAG and radio groups
 remain available in `sceneData.optionalContent`.
+
+Layers with a PDF View `/Zoom` rule also expose `zoom: { min, max? }` and
+`zoomOverridden`. A magnification of 1 means actual size (96 CSS pixels per
+72 PDF points). A layer is active at or above `min` and below `max`. Omitted
+maxima have no upper bound. An explicit layer choice, including a bulk
+choice, overrides the rule until `resetLayerVisibility()`. Reset uses the
+current magnification. A `/View` recommendation of OFF prevents automatic
+activation. Invalid ranges raise an `optional-content.invalid-zoom` warning.
+
+Three.js measures the longer projected unit axis at each page's center.
+Independently scaled pages can therefore differ. The panel and `getLayers()`
+report a layer as visible if any page enables it. Use the snapshot's
+`conditions` for individual paints. Native viewers connect the camera through
+`createLayerVisibilityController`. A custom host can call
+`controller.setMagnification(scale)` directly. A standalone
+`OptionalContentController` also accepts a function of the zero-based page
+index. Only a visibility change requires a new revision.
 
 ```ts
 const layers = pdf.getLayers();

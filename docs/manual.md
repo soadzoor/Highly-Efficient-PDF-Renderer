@@ -829,8 +829,9 @@ choose a compact layout.
 Page selection and grid options apply when loading a PDF. A HEP file contains
 an already-composed scene, so these options do not change its pages or layout.
 
-The native and Three demos initially show multipage PDFs and HEPs in **Reader**:
-a centered vertical column with ordinary scrolling and lazy page thumbnails.
+The native and Three.js demos open multipage PDFs and HEPs in **Reader** with
+**Fit Page** selected so the entire first page is visible. Reader displays a
+centered vertical column with ordinary scrolling and lazy page thumbnails.
 Use the compact toolbar to jump to a page, enter a zoom percentage, fit the page
 width or whole page, find text, or open advanced settings. Ctrl/Cmd+wheel and
 pinch zoom the document; unmodified wheel and touch dragging scroll. The
@@ -1210,8 +1211,11 @@ Dependency margins follow the renderer's coverage: strokes include their width
 and screen-space antialiasing, while fill and transformed glyph quads need only a
 small rasterization margin around their existing bounds. Zooming out therefore
 does not artificially expand fill/text dependencies by the larger stroke margin.
-Overlapping paints still retain their required order, including all stroke LOD
-levels; unknown projection scales keep source order.
+The default `paintOrdering: "auto"` caps these margins for small thumbnails,
+so very close paints can swap order in a large overview. For comparisons
+where subpixel differences matter, set `paintOrdering: "strict"` when
+creating the renderer or PDF object. This can cost extra draws. It leaves
+stroke and text detail settings unchanged.
 
 For scenes with explicit paint order, native and Three.js rendering also omit
 redundant opaque straight strokes from their temporary draw lists. Comparisons
@@ -1507,6 +1511,52 @@ instances, and `rasterTextureBatchInstances` counts those using texture batches.
 Atlas storage retains independent mip chains and reuses them during camera
 motion. Images fall back to individual draws if batch resources are unavailable.
 
+Native WebGPU uses the same texture batches for whole images that paint
+consecutively: up to fourteen textures and 512 images per draw, each with its
+own clip root, opacity and linear or nearest filtering. Devices that sample
+fewer than sixteen textures per shader stage get correspondingly smaller
+batches, always leaving one for the clip store. Batches end at vector paints,
+blend modes, Multiply passes and compositor spans. Monochrome, compressed,
+tiled and repeated images draw on their own. `rasterTextureBatches`
+and `rasterTextureBatchInstances` count WebGPU batches as they do in WebGL.
+Native WebGPU draws images individually while it validates the batch
+pipeline. If validation fails, it logs a warning and keeps those draws.
+
+Both Three.js backends use the same texture batches for whole images that
+paint consecutively in the shared paint plan: up to fourteen textures and 512
+images per draw, each with its own clip root. WebGL keeps thirteen textures with
+shared page transforms, whose tables take texture units; WebGPU reads those
+tables in the vertex stage and keeps fourteen. A batch is an ordinary Three mesh
+at its first image's paint position and never crosses a compositor span, a
+vector paint or a blend mode. Small batches use programs with one, two, four or
+eight samplers, so they do not bind unused texture units. Monochrome,
+compressed, nearest-filtered, tiled, repeated and blended images draw on their
+own. Refined pixels at
+an unchanged position update the batch's texture in place; layer visibility,
+residency, replanning and other replacements rebuild the batches on the next
+frame. `three.rasterDraws` counts image draws after batching,
+`three.rasterTextureBatchesCreated` counts batches built in a frame and
+`three.rasterTextureBatchRebuild` times their construction. The first frame
+can draw images individually while Three.js checks the batch shader. A
+failed WebGL link or WebGPU pipeline check logs a warning and retries with
+fewer texture slots. If no batch works, the images keep their individual
+draws. A restored WebGL context or new WebGPU device gets fresh checks.
+
+In the Three.js WebGL integration, each fill, stroke and text layer reads its
+float geometry stores from one packed texture instead of up to eight separate
+ones. Text layers that share a glyph store also share one packed texture of its
+outlines. Instance colours (bytes) and the glyph raster atlas (filtered) stay
+separate textures. Each store keeps its own layout and values; the shader only
+adds the store's offset in the packed texture. Programs alternate between fill,
+stroke and text in paint order. Each switch now rebinds one data texture
+instead of up to eight. Packed textures stay within 4096 texels per
+side unless one store is already larger; stores that do not fit together are
+split across several textures. Data is uploaded with `copyTextureToTexture`
+straight from the stores' existing arrays, so CPU memory does not grow. GPU
+memory grows only by the unused space between stores. A store that changes size
+after its layer is built keeps its earlier data and logs a warning. WebGPU
+keeps separate textures.
+
 Native WebGL also bounds ordinary fill quads by each instance's clip-chain
 bounds in the orthographic view. The original path coverage, cell-index origin,
 clip tests, masks and paint order remain intact. With `geometryDiagnostics: true`,
@@ -1694,9 +1744,16 @@ do not sum parent and child durations.
 `three.cachedPaintPlans` counts frames that replay a stable compositor plan;
 `three.paintPlanBuilds` counts frames that rebuild it. Visibility revisions,
 paint selection, proxy replacement, surface size and fold eligibility invalidate
-the plan. Projected rectangles and computed mask vectors still update every
-frame. `three.cachedProxyLookups` and `three.cachedGeometrySelections` count
-reused draw lookups and complete geometry selections.
+the plan. In Three.js, a selection that only drops paints keeps the plan while
+the plan still holds every selected paint and at most half of its paints have
+dropped out. The compositor skips empty batches, and an image or gradient that
+the selection dropped reaches no pixel of the surface, so panning past page
+edges no longer rebuilds the plan. Native WebGL and WebGPU rebuild on any
+selection change. Projected rectangles and computed mask vectors still update
+every frame. `three.cachedProxyLookups` and `three.cachedGeometrySelections` count
+reused draw lookups and complete geometry selections. `three.geometrySelections`
+counts selections computed again; while panning or redrawing an unchanged view
+it should stay near zero.
 
 Native WebGL and WebGPU also replay stable paint plans. Their `cachedPaintPlans`,
 `paintPlanBuilds` and `paintPlanOperations` counters describe this reuse. Canonical
@@ -1955,6 +2012,12 @@ they are not an automatic continuous FPS benchmark. Profiling itself has overhea
 `heprPerf.start({ gpu: false })` provides a CPU-only capture. Rendering remains
 unchanged by the capture, and the HUD text updates at most ten times per second
 while camera and interaction processing continue every frame.
+
+Some PDFs switch layers as you zoom. For example, on PDF page 269 of the
+ISO 32000-2 sponsored edition, Figure 48's detail image appears at 300%
+and disappears at 600%. Changing a layer manually keeps your choice until
+you reset the layers. If an older HEP file lacks the zoom rules, reopen
+the original PDF or convert it again to enable them.
 
 The Three.js example preserves applied layer visibility when switching WebGL/WebGPU
 backends, including a panel change still finishing when the switch begins. Layer

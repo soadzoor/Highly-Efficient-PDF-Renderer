@@ -1,6 +1,7 @@
 import type { PdfBlendMode } from "./heprDocumentData";
 import type { Bounds, VectorScene } from "./pdfVectorExtractor";
 import { VectorDrawRunCuller } from "./vectorDrawRunCulling";
+import { groupPagesByExtent, PageTree, paintOrderMarginLimit } from "./vectorPageDrawScheduler";
 
 interface ScenePaintScope {
   optionalContent?: number;
@@ -217,9 +218,10 @@ function paintsSourceOverOnly(scene: VectorScene, nodes: readonly ScenePaintNode
 }
 
 /**
- * The rendering-equivalent paint graph, cached per scene. Source order, run
- * indices and geometry are untouched; only the group structure the compositor
- * has to allocate surfaces for changes:
+ * The rendering-equivalent paint graph, cached per scene. Run indices and
+ * geometry are untouched; the group structure the compositor has to allocate
+ * surfaces for changes, and so can the order of root paints that cannot reach
+ * one another (see `hoistPastDistantComposites`):
  *
  * - A group that is fully opaque, unmasked, Normal-blend and non-knockout
  *   paints exactly where its parent would, so it is spliced into the parent.
@@ -313,9 +315,174 @@ export function normalizeScenePaintGraph(scene: VectorScene, colorBatchingEnable
     }
     return result;
   };
-  const roots = rewrite(scene.paintGraph.roots, 0, false, false);
+  const roots = hoistPastDistantComposites(scene, rewrite(scene.paintGraph.roots, 0, false, false));
   cache.set(scene, roots);
   return roots;
+}
+
+/**
+ * Whether every group among these nodes admits Vector LOD overview levels:
+ * opaque, unmasked, non-knockout Normal or isolated Darken, in a scene whose
+ * paints carry no blend mode of their own. Overview levels merge strokes by
+ * source adjacency across paints, so they also need the graph in source order
+ * (see `strokeLodOverviewAllowed`).
+ */
+export function paintsAdmitStrokeOverview(scene: VectorScene, nodes: readonly ScenePaintNode[]): boolean {
+  if (scene.drawRuns?.some(run => run.blendMode)) return false;
+  const visit = (list: readonly ScenePaintNode[]): boolean => list.every(node => node.kind !== "group" ||
+    (node.alpha === 1 && !node.knockout && !node.softMask &&
+      (node.blendMode === "Normal" || (node.blendMode === "Darken" && node.isolated)) && visit(node.children)));
+  return visit(nodes);
+}
+
+const runExtents = new WeakMap<VectorScene, Float64Array | null>();
+
+/**
+ * Four bounds per canonical draw run, from the geometry the culler tests, and
+ * NaN for a paint whose extent cannot be measured. null when the scene cannot
+ * be measured at all - a synthetic one without the geometry stores, above all.
+ */
+function sceneRunExtents(scene: VectorScene): Float64Array | null {
+  if (runExtents.has(scene)) return runExtents.get(scene)!;
+  const runs = scene.drawRuns ?? [];
+  let result: Float64Array | null;
+  try {
+    const culler = new VectorDrawRunCuller(scene);
+    const box = [0, 0, 0, 0];
+    result = new Float64Array(runs.length * 4);
+    for (let index = 0; index < runs.length; index++) {
+      try { culler.getBounds(index, 0, box); } catch { box.fill(NaN); }
+      if (box.some(value => Number.isNaN(value))) box.fill(NaN);
+      result.set(box, index * 4);
+    }
+  } catch { result = null; }
+  runExtents.set(scene, result);
+  return result;
+}
+
+/**
+ * Moves root paints of a multi-page document ahead of the root composites they
+ * cannot reach, so the source-over paints between composites on different
+ * pages share one span and one set of batched draws instead of a set per span.
+ *
+ * Every root group and every paint with its own blend mode is a composite: it
+ * ends the compositor's span, and nothing before or after it may cross it.
+ * Composites keep their order, and so do the plain paints, each of which goes
+ * to the earliest span after every composite and every plain paint of its page
+ * group that came before it in the source. A page group is the scheduler's:
+ * pages whose paint extents, padded by its minification margin, meet. A paint
+ * therefore only moves ahead of composites whose padded extents it cannot
+ * meet, which leaves every pixel as it was while the largest page is at least
+ * MIN_RESOLVED_PAGE_PIXELS long; below that, the paints that commute are those
+ * the scheduler itself already lets commute (see `paintOrderMarginLimit`). An
+ * extent that cannot be measured keeps everything after it in place.
+ *
+ * Adjacent stroke runs with consecutive strokes stay together, since Vector
+ * LOD may have merged strokes across them (see `strokePaintGroups`). Scenes
+ * that admit Vector LOD overview levels keep their order, since those levels
+ * merge strokes regardless of paint (see `paintsAdmitStrokeOverview`).
+ */
+function hoistPastDistantComposites(scene: VectorScene, roots: ScenePaintNode[]): ScenePaintNode[] {
+  const runs = scene.drawRuns, rects = scene.pageRects;
+  const pages = (rects?.length ?? 0) / 4;
+  if (!runs || pages < 2 || !Number.isInteger(pages) || !rects.every(Number.isFinite)) return roots;
+  const margin = paintOrderMarginLimit(scene);
+  if (!Number.isFinite(margin)) return roots;
+  const retainedRuns = new Map<number, number>();
+  runs.forEach((run, index) => { if (run.kind === "raster" && run.count === 1) retainedRuns.set(run.first, index); });
+  const leafRun = (node: ScenePaintNode): number | undefined =>
+    node.kind === "draw" ? node.runIndex : node.kind === "retained" ? retainedRuns.get(node.rasterIndex) : undefined;
+  const composite = (node: ScenePaintNode): boolean => node.kind === "group" || !!runs[leafRun(node) ?? -1]?.blendMode;
+  if (!roots.some(composite) || paintsAdmitStrokeOverview(scene, roots)) return roots;
+  const extents = sceneRunExtents(scene);
+  if (!extents) return roots;
+  // Each root's page, by the center of its padded extent, as the scheduler
+  // assigns paints; UNMEASURED and EMPTY otherwise. The page is only a
+  // partitioning hint: its group's extent includes every root assigned to it.
+  const UNMEASURED = -1, EMPTY = -2;
+  const pageOf = new Int32Array(roots.length);
+  const pageBounds = new Float64Array(pages * 4);
+  for (let page = 0; page < pages; page++) pageBounds.set([Infinity, Infinity, -Infinity, -Infinity], page * 4);
+  const tree = new PageTree(rects, Uint32Array.from({ length: pages }, (_, page) => page));
+  const box = [0, 0, 0, 0];
+  roots.forEach((node, index) => {
+    box[0] = box[1] = Infinity; box[2] = box[3] = -Infinity;
+    let measured = true;
+    const include = (run: number | undefined): void => {
+      if (run === undefined || run >= runs.length) return;
+      const offset = run * 4;
+      if (Number.isNaN(extents[offset])) { measured = false; return; }
+      box[0] = Math.min(box[0], extents[offset]); box[1] = Math.min(box[1], extents[offset + 1]);
+      box[2] = Math.max(box[2], extents[offset + 2]); box[3] = Math.max(box[3], extents[offset + 3]);
+    };
+    // A group composites within its own paints' extent; its soft mask can
+    // only take coverage away, as in scenePaintNodeBounds.
+    const visit = (nodes: readonly ScenePaintNode[]): void => {
+      for (const child of nodes) { if (child.kind === "group") visit(child.children); else include(leafRun(child)); }
+    };
+    if (node.kind === "group") visit(node.children); else include(leafRun(node));
+    if (!measured) { pageOf[index] = UNMEASURED; return; }
+    // Test for emptiness after padding. A hairline just outside its clip
+    // can still cover pixels inside it and must respect nearby composites.
+    box[0] -= margin; box[1] -= margin;
+    box[2] += margin; box[3] += margin;
+    if (!(box[0] <= box[2] && box[1] <= box[3])) { pageOf[index] = EMPTY; return; }
+    const page = tree.nearest((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5), offset = page * 4;
+    pageOf[index] = page;
+    pageBounds[offset] = Math.min(pageBounds[offset], box[0]);
+    pageBounds[offset + 1] = Math.min(pageBounds[offset + 1], box[1]);
+    pageBounds[offset + 2] = Math.max(pageBounds[offset + 2], box[2]);
+    pageBounds[offset + 3] = Math.max(pageBounds[offset + 3], box[3]);
+  });
+  const groups = new Int32Array(pages);
+  groupPagesByExtent(pageBounds, groups);
+  // spans[i] holds the plain roots painted after composites[i - 1].
+  const spans: ScenePaintNode[][] = [[]], composites: ScenePaintNode[] = [];
+  // The earliest span each page group's next plain root may join, and the one
+  // every root must join once a root without a measurable extent was placed.
+  const earliest = new Int32Array(pages);
+  let floor = 0;
+  let unit: number[] = [];
+  const place = (): void => {
+    if (!unit.length) return;
+    let span = floor;
+    for (const index of unit) {
+      const page = pageOf[index];
+      span = Math.max(span, page === UNMEASURED ? spans.length - 1 : page >= 0 ? earliest[groups[page]] : 0);
+    }
+    for (const index of unit) {
+      spans[span].push(roots[index]);
+      const page = pageOf[index];
+      if (page === UNMEASURED) floor = span;
+      else if (page >= 0) earliest[groups[page]] = span;
+    }
+    unit = [];
+  };
+  const glued = (previous: ScenePaintNode, next: ScenePaintNode): boolean => {
+    if (previous.kind !== "draw" || next.kind !== "draw" || next.runIndex !== previous.runIndex + 1) return false;
+    const first = runs[previous.runIndex], second = runs[next.runIndex];
+    return first.kind === "stroke" && second.kind === "stroke" && first.first + first.count === second.first;
+  };
+  roots.forEach((node, index) => {
+    if (composite(node)) {
+      place();
+      composites.push(node);
+      spans.push([]);
+      const page = pageOf[index];
+      if (page === UNMEASURED) floor = spans.length - 1;
+      else if (page >= 0) earliest[groups[page]] = spans.length - 1;
+      return;
+    }
+    if (unit.length && !glued(roots[unit[unit.length - 1]], node)) place();
+    unit.push(index);
+  });
+  place();
+  const result: ScenePaintNode[] = [];
+  spans.forEach((span, index) => {
+    for (const node of span) result.push(node);
+    if (index < composites.length) result.push(composites[index]);
+  });
+  return result.every((node, index) => node === roots[index]) ? roots : result;
 }
 
 const spanSegments = new WeakMap<VectorScene, Uint32Array>();
@@ -377,6 +544,42 @@ export function scenePaintSpanSegments(scene: VectorScene, colorBatchingEnabled 
   return segments;
 }
 
+/**
+ * Whether the normalized graph visits each run at most once, and the runs of
+ * each span in source order: the order batch builders and the scheduler take
+ * paints in (see `orderRunsBySpan`). A moved root paint only changes which span
+ * a paint joins, never the order within one, so two runs that are adjacent in
+ * source order and share a span are also adjacent in the graph. With
+ * `complete`, every run must be visited. Public graphs may visit runs in any
+ * order and fail this.
+ */
+export function scenePaintGraphSpanOrdered(scene: VectorScene, complete = false, colorBatchingEnabled = true,
+  blackDarkenSourceOverEnabled = true): boolean {
+  const segments = scenePaintSpanSegments(scene, colorBatchingEnabled, blackDarkenSourceOverEnabled);
+  if (!segments) return false;
+  const runs = scene.drawRuns!;
+  const retainedRuns = new Map<number, number>();
+  runs.forEach((run, index) => { if (run.kind === "raster" && run.count === 1) retainedRuns.set(run.first, index); });
+  const seen = new Uint8Array(runs.length);
+  let previous = -1, visited = 0;
+  const visit = (nodes: readonly ScenePaintNode[]): boolean => {
+    for (const node of nodes) {
+      if (node.kind === "group") {
+        if ((node.softMask && !visit(node.softMask.children)) || !visit(node.children)) return false;
+        continue;
+      }
+      const index = node.kind === "draw" ? node.runIndex : retainedRuns.get(node.rasterIndex);
+      if (index === undefined || index >= runs.length || seen[index]) return false;
+      // Span ids never fall along the walk, so equal ids are one stretch.
+      if (previous >= 0 && segments[index] === segments[previous] && index < previous) return false;
+      seen[index] = 1; previous = index; visited++;
+    }
+    return true;
+  };
+  return visit(normalizeScenePaintGraph(scene, colorBatchingEnabled, blackDarkenSourceOverEnabled)) &&
+    (!complete || visited === runs.length);
+}
+
 export interface ScenePaintExtents {
   /** Per node list the compositor renders as a unit. */
   nodes: Map<readonly ScenePaintNode[], Bounds>;
@@ -412,10 +615,8 @@ export function scenePaintNodeBounds(scene: VectorScene, colorBatchingEnabled = 
   // Bounds are only ever an optimization, so a scene this cannot measure -
   // a synthetic one without the geometry stores, above all - simply reports
   // nothing and every pass covers its whole surface, as it always did.
-  let culler: VectorDrawRunCuller;
-  try { culler = new VectorDrawRunCuller(scene); }
-  catch { cache.set(scene, result); return result; }
-  const box = [0, 0, 0, 0];
+  const measured = sceneRunExtents(scene);
+  if (!measured) { cache.set(scene, result); return result; }
   const perRun = new Float64Array(runs.length * 4);
   const retainedRuns = new Map<number, number>();
   runs.forEach((run, index) => { if (run.kind === "raster" && run.count === 1) retainedRuns.set(run.first, index); });
@@ -435,9 +636,8 @@ export function scenePaintNodeBounds(scene: VectorScene, colorBatchingEnabled = 
       }
       const index = node.kind === "draw" ? node.runIndex : retainedRuns.get(node.rasterIndex);
       if (index === undefined || index >= runs.length) continue;
-      try { culler.getBounds(index, 0, box); }
-      catch { include(UNBOUNDED); continue; }
-      if (box.some(value => Number.isNaN(value))) { include(UNBOUNDED); continue; }
+      const box = measured.subarray(index * 4, index * 4 + 4);
+      if (Number.isNaN(box[0])) { include(UNBOUNDED); continue; }
       perRun.set(box, index * 4);
       include({ minX: box[0], minY: box[1], maxX: box[2], maxY: box[3] });
     }

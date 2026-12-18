@@ -1,3 +1,5 @@
+import { paintScene, type PaintOrdering } from "./paintOrdering";
+import { canvasMagnification } from "./readerGeometry";
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
 import { buildCompactMonochromeAtlas, type CompactMonochromeAtlas } from "./compactMonochromeRaster";
 import {
@@ -293,6 +295,7 @@ export interface ViewStateUpdateOptions {
 
 /** WebGL native renderer construction options. */
 export interface WebGlPdfRendererOptions {
+  paintOrdering?: PaintOrdering;
   /** Preserve the WebGL drawing buffer after presentation. */
   preserveDrawingBuffer?: boolean;
   /** Minimum vector stroke width in final device pixels; 0 disables it. Booleans map to 0/1. */
@@ -729,6 +732,7 @@ export class WebGlPdfRenderer {
   /** Per kind, canonical run indices sorted by their first primitive. */
   private runLookup: CanonicalRunLookup | null = null;
   private orderedInstanceBuffer: WebGLBuffer | null = null;
+  private readonly paintOrdering: PaintOrdering;
   private mixedVectorBatchingEnabled = true;
   private mixedVectorBatchingUnavailable = false;
   private mixedVectorBatches: MixedVectorBatches | null = null;
@@ -804,6 +808,10 @@ export class WebGlPdfRenderer {
   private textLodRuntime: TextLodRuntime | null = null;
 
   private orderedTextLod: OrderedTextLodSelection | null = null;
+  /** Whether this frame's ordered text uses the LOD selection rather than exact glyphs. */
+  private orderedTextLodActive = false;
+  /** The canonical-order selection in selectedTextInstanceIdBuffer, by revision. */
+  private canonicalTextLodUpload: { selection: OrderedTextLodSelection; revision: number } | null = null;
 
   private textLodGpuActive = false;
 
@@ -943,6 +951,15 @@ export class WebGlPdfRenderer {
   private rafHandle = 0;
 
   private frameListener: FrameListener | null = null;
+  private magnificationListener: ((scale: number) => void) | null = null;
+  setMagnificationListener(listener: ((scale: number) => void) | null): void {
+    this.magnificationListener = listener;
+  }
+
+  private notifyMagnification(zoom: number): void {
+    this.magnificationListener?.(canvasMagnification(this.canvas, zoom));
+  }
+
   private frameDrawCalls = 0;
 
   private lastFillDrawFirst = 0;
@@ -1061,6 +1078,7 @@ export class WebGlPdfRenderer {
     }
 
     this.gl = context as WebGL2RenderingContext;
+    this.paintOrdering = options.paintOrdering ?? "auto";
     this.mixedVectorBatchingEnabled = options.mixedVectorBatching !== false;
     // Separate sampler slots prevent stroke/fill/text switches from rebinding
     // one another's textures. Other rendering paths retain their existing slots.
@@ -1542,6 +1560,7 @@ export class WebGlPdfRenderer {
       usedCulling: this.scene?.drawRuns ? this.orderedRunsCulled : !this.usingAllSegments,
       zoom: 1 / localUnitsPerPixel
     };
+    this.notifyMagnification(stats.zoom);
     this.frameListener?.(stats);
     return stats;
   }
@@ -2103,8 +2122,13 @@ export class WebGlPdfRenderer {
     this.pageTextRanges = normalizePageTextRanges(scene, this.pageRects, this.textInstanceCount);
     this.textLodRuntime?.dispose();
     this.orderedTextLod = null;
+    this.orderedTextLodActive = false;
+    this.canonicalTextLodUpload = null;
     const lodStarted = performance.now();
-    const textLodBuildResult = this.thumbnailMode || this.scenePaintVisibility.requiresCompositing || getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
+    // Compositor spans draw the plan's selected exact/coarse IDs, and canonical
+    // fallbacks (soft-mask contents, knockout objects) the same selection in
+    // glyph order, so transparency groups never force exact glyphs.
+    const textLodBuildResult = this.thumbnailMode || getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
       ? getOrBuildTextLod(scene)
       : getCachedTextLod(scene);
     this.recordPerformanceTransition("pageSwap.textLod", performance.now() - lodStarted);
@@ -2401,6 +2425,7 @@ export class WebGlPdfRenderer {
     }
     this.externalFrameDriver = true;
     this.frameListener = null;
+    this.magnificationListener = null;
     this.interactionViewportProvider = null;
     this.destroyVectorMinifyResources();
     this.destroyVectorLodResources();
@@ -2535,6 +2560,8 @@ export class WebGlPdfRenderer {
     this.textLodRuntime?.dispose();
     this.textLodRuntime = null;
     this.orderedTextLod = null;
+    this.orderedTextLodActive = false;
+    this.canonicalTextLodUpload = null;
     this.textLodGpuActive = false;
     this.selectedTextInstanceIds = new Float32Array(0);
     this.selectedTextInstanceCount = 0;
@@ -2619,6 +2646,7 @@ export class WebGlPdfRenderer {
   private renderFrame(timestamp: number, profile: RenderPerformanceProfiler | null): void {
     profile?.beginSection("cameraAndState");
     const isCameraAnimating = this.updateCameraWithDamping(timestamp);
+    this.notifyMagnification(this.zoom);
     this.updatePanReleaseVelocitySample(timestamp);
     const gl = this.gl;
     this.ensureRenderState();
@@ -4196,10 +4224,14 @@ export class WebGlPdfRenderer {
           strokes += this.drawVisibleSegments(width, height, x, y, zoom, { start: run.first, count: run.count });
         }
       } else if (run.kind === "text" && this.textRenderingEnabled) {
+        // Plan batches carry selected IDs; canonical paints, such as soft-mask
+        // contents, draw the same selection in glyph order.
+        const lod = this.vectorClipIndex === -2 ? null : this.canonicalTextLodRange(run);
+        const range = lod ?? { start: run.first, count: run.count };
         profile?.add("drawBatches");
         profile?.add("textBatches");
-        profile?.add("glyphInstances", run.count);
-        this.drawTextInstances(width, height, x, y, zoom, undefined, { start: run.first, count: run.count });
+        profile?.add("glyphInstances", range.count);
+        if (range.count > 0) this.drawTextInstances(width, height, x, y, zoom, undefined, range, lod !== null);
       } else {
         for (let index = run.first; index < run.first + run.count; index++) {
           if (run.kind === "raster" && this.rasterRenderingEnabled) {
@@ -4263,9 +4295,9 @@ export class WebGlPdfRenderer {
       } : null;
       const colorBatchingEnabled = plan?.colorBatchingEnabled ?? false;
       const blackDarkenSourceOverEnabled = plan?.blackDarkenSourceOverEnabled ?? false;
-      const segments = scenePaintSpanSegments(this.scene!, colorBatchingEnabled, blackDarkenSourceOverEnabled);
+      const segments = scenePaintSpanSegments(paintScene(this.scene!, this.paintOrdering), colorBatchingEnabled, blackDarkenSourceOverEnabled);
       try {
-        this.paintCompositor.render(this.scene!, width, height, (spanRuns, shapeOnly) => {
+        this.paintCompositor.render(paintScene(this.scene!, this.paintOrdering), width, height, (spanRuns, shapeOnly) => {
           this.invalidateOrderedState();
           this.paintShapeOnly = shapeOnly;
           const previous = strokes;
@@ -4720,7 +4752,8 @@ export class WebGlPdfRenderer {
       cameraCenterY: number;
       zoom: number;
     },
-    range?: InstanceRange
+    range?: InstanceRange,
+    canonicalLod = false
   ): number {
     if (!this.scene || this.textInstanceCount <= 0) {
       return 0;
@@ -4744,7 +4777,7 @@ export class WebGlPdfRenderer {
     gl.bindVertexArray(this.textVao);
     if (this.vectorClipIndex !== -2) gl.bindBuffer(
       gl.ARRAY_BUFFER,
-      useTextLodSelection ? this.selectedTextInstanceIdBuffer : this.allTextInstanceIdBuffer
+      useTextLodSelection || canonicalLod ? this.selectedTextInstanceIdBuffer : this.allTextInstanceIdBuffer
     );
 
     const dedicatedUnits = this.usesDedicatedPaintUnits();
@@ -4810,6 +4843,7 @@ export class WebGlPdfRenderer {
     zoomValue: number
   ): boolean {
     const runtime = this.textLodRuntime;
+    this.orderedTextLodActive = false;
     if (!runtime || !this.textLodGpuActive || this.textLodMode === "off") {
       if (this.orderedTextLod) this.orderedBatches?.setTextSelection(null);
       return false;
@@ -4834,6 +4868,7 @@ export class WebGlPdfRenderer {
     if (this.orderedTextLod) {
       this.orderedTextLod.update(selection);
       this.orderedBatches?.setTextSelection(this.orderedTextLod);
+      this.orderedTextLodActive = true;
       return true;
     }
     if (!selection.changed) {
@@ -4853,6 +4888,27 @@ export class WebGlPdfRenderer {
       this.gl.DYNAMIC_DRAW
     );
     return true;
+  }
+
+  /**
+   * The selected IDs a canonical text paint draws, or null for exact glyphs.
+   * Uploads the selection in glyph order once per selection change, and only
+   * in frames that draw canonical text.
+   */
+  private canonicalTextLodRange(run: VectorDrawRun): InstanceRange | null {
+    const selection = this.orderedTextLod;
+    if (!selection || !this.orderedTextLodActive || !this.selectedTextInstanceIdBuffer) return null;
+    const range = selection.canonicalRange(run.first, run.count);
+    const upload = this.canonicalTextLodUpload;
+    if (upload?.selection !== selection || upload.revision !== selection.revision) {
+      const ids = selection.canonicalIds;
+      if (this.selectedTextInstanceIds.length < ids.length) this.selectedTextInstanceIds = new Float32Array(ids.length);
+      this.selectedTextInstanceIds.set(ids);
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.selectedTextInstanceIdBuffer);
+      this.gl.bufferData(this.gl.ARRAY_BUFFER, this.selectedTextInstanceIds.subarray(0, ids.length), this.gl.DYNAMIC_DRAW);
+      this.canonicalTextLodUpload = { selection, revision: selection.revision };
+    }
+    return range;
   }
 
   private drawTextInstanceRanges(ranges: InstanceRange[]): number {
@@ -6157,7 +6213,7 @@ export class WebGlPdfRenderer {
     this.vectorLodStats = null;
     this.orderedBatches = scene.drawRuns ? new VectorOrderedBatches(scene,
       this.vectorLodRuntime && this.vectorLodRuntime.levels.length > 1 ? this.vectorLodRuntime : null,
-      this.fillDrawData ?? undefined) : null;
+      this.fillDrawData ?? undefined, this.paintOrdering) : null;
     this.orderedRunCuller = this.thumbnailMode ? null : this.orderedBatches?.createRunCuller() ?? null;
     if (this.orderedTextLod) this.orderedRunCuller?.includeTextLod(this.orderedTextLod.data);
     this.runLookup = buildCanonicalRunLookup(scene);

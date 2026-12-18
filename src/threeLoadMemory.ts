@@ -1,6 +1,9 @@
 import * as THREE from "three";
 import type { VectorScene } from "./pdfVectorExtractor";
 
+/** `THREE_PACKED_DATA_STORE` in threePackedDataTextures.ts; a registry symbol keeps this module import-free. */
+const PACKED_DATA_STORE = Symbol.for("hepr.threePackedDataStore");
+
 interface BufferTally {
   views: Set<ArrayBufferView>;
   buffers: Set<ArrayBufferLike>;
@@ -138,6 +141,9 @@ export function describeThreeLoadMemory(root: THREE.Object3D, scene: VectorScene
     };
     inspectImage(texture.image);
     for (const mipmap of texture.mipmaps) inspectImage(mipmap);
+    // WebGL uploads a packed store only into its packed texture, which is
+    // estimated where a material references it.
+    if ((texture as THREE.Texture & { [PACKED_DATA_STORE]?: boolean })[PACKED_DATA_STORE] === true) return;
     const flags = texture as unknown as Record<string, unknown>;
     // Render-target allocations, cube/array layouts and implementation-specific
     // formats need renderer knowledge; leave them visibly unestimated.

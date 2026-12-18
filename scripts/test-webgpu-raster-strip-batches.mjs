@@ -26,6 +26,8 @@ try {
     renderer.requestFrame = () => {};
     renderer.vectorClipBindGroups = [{ clip: -2 }, { clip: -1 }, { clip: 0 }];
     renderer.fillBindGroup = { fill: true };
+    // Isolate the strip fallback here; texture batching has its own cases.
+    renderer.rasterTextureBatchUnavailable = true;
     return { device, renderer };
   };
 
@@ -147,6 +149,24 @@ try {
     renderer.dispose();
     assert(reuploaded.every(batch => batch.texture.destroyed && batch.instanceBuffer.destroyed));
     assert(device.textures.every(texture => texture.destroyed));
+    assert(device.buffers.every(buffer => buffer.destroyed));
+  }
+
+  {
+    // With texture batching, a partial strip run draws its original images in one batch.
+    const { renderer, device } = create();
+    renderer.rasterTextureBatchUnavailable = false;
+    renderer.configureRasterLayers(scene);
+    renderer.orderedRunCuller = { select: () => [{ ...scene.drawRuns[0], first: 1, count: 3 }] };
+    const draws = submit(renderer);
+    assert.equal(draws.length, 1);
+    assert.equal(draws[0].pipeline, renderer.rasterTextureBatchPipeline);
+    assert.deepEqual(draws[0].args, [4, 3, 0, 0]);
+    const slot = renderer.rasterTextureBatchSlots[0];
+    const values = device.writes.findLast(write => write.buffer === slot.buffer).values;
+    assert.deepEqual([0, 1, 2].map(row => values[row * 20 + 4]), [1, 2, 3], "only the selected images, in order");
+    assert.deepEqual([0, 1, 2].map(row => values[row * 20 + 7]), [0, 0, 0], "with the run's clip root");
+    renderer.dispose();
     assert(device.buffers.every(buffer => buffer.destroyed));
   }
 

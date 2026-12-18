@@ -47,6 +47,8 @@ export interface RendererApi {
   /** Apply a prepared, immutable visibility revision without uploading geometry again. */
   setOptionalContentVisibility?(snapshot: OptionalContentSnapshot): void;
   getOptionalContentVisibility?(): OptionalContentSnapshot | null;
+  /** PDF magnification for the viewer's automatic layer controller. */
+  setMagnificationListener?(listener: ((scale: number) => void) | null): void;
   /** Subscribe to per-frame draw diagnostics. */
   setFrameListener(listener: ((stats: DrawStats) => void) | null): void;
   /** Schedule a native draw without changing its scene or camera. */

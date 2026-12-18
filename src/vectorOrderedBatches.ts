@@ -3,9 +3,10 @@ import type { Bounds, VectorDrawRun, VectorScene } from "./pdfVectorExtractor";
 import { vectorFillDrawData, VectorFillDrawSelection } from "./vectorFillDrawSelection";
 import type { VectorStrokeLodRuntime } from "./vectorStrokeLodCore";
 import { explicitStrokePaintOrigins } from "./vectorStrokePaintOrder";
-import { scenePaintSpanSegments } from "./scenePaintGraph";
+import { scenePaintGraphSpanOrdered, scenePaintSpanSegments } from "./scenePaintGraph";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
-import { VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
+import { paintScene, type PaintOrdering } from "./paintOrdering";
+import { orderRunsBySpan, VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
 import { VectorStrokeRedundancy } from "./vectorStrokeRedundancy";
 import { VectorRunClipElision } from "./vectorRunClipElision";
 import {
@@ -31,7 +32,7 @@ export class VectorOrderedBatches {
    */
   readonly batchSegments: number[] = [];
   /**
-   * Whether `batchSegments` rises along `batches`. A consumer walking the spans
+   * Whether each span follows source order and `batchSegments` rises along `batches`. A consumer walking the spans
    * in graph order can then take each one's batches as a contiguous stretch. A
    * graph that visits its paints out of source order can break this, and such a
    * consumer must fall back to submitting paints one at a time.
@@ -115,8 +116,9 @@ export class VectorOrderedBatches {
   get colorBatchingEnabled(): boolean { return this.redundancyEnabled && this.strokeColorsMatchSource; }
   get blackDarkenSourceOverEnabled(): boolean { return this.colorBatchingEnabled && this.blackPreserved; }
 
-  constructor(scene: VectorScene, runtime: VectorStrokeLodRuntime | null, fills = vectorFillDrawData(scene)) {
-    this.scene = scene;
+  constructor(scene: VectorScene, runtime: VectorStrokeLodRuntime | null, fills = vectorFillDrawData(scene),
+    ordering: PaintOrdering = "auto") {
+    this.scene = paintScene(scene, ordering);
     this.runtime = runtime;
     this.fillSelection = new VectorFillDrawSelection(fills);
     this.cullingPadding = (runtime?.levels.at(-1)?.tolerance ?? 0) * 2;
@@ -229,6 +231,10 @@ export class VectorOrderedBatches {
   private rebuildScheduler(): void {
     this.segments = sceneRequiresPaintCompositing(this.scene)
       ? scenePaintSpanSegments(this.scene, this.colorBatchingEnabled, this.blackDarkenSourceOverEnabled) : null;
+    // Ordering by span cannot repair a graph that reverses paints inside
+    // a span. Submit those graphs directly in the compositor's own order.
+    this.spanOrdered = !this.segments || scenePaintGraphSpanOrdered(this.scene, false,
+      this.colorBatchingEnabled, this.blackDarkenSourceOverEnabled);
     let maxSpan = 0;
     for (const span of this.segments ?? []) maxSpan = Math.max(maxSpan, span);
     this.scheduledSpanPrefix = new Uint32Array(maxSpan + 2);
@@ -325,7 +331,6 @@ export class VectorOrderedBatches {
     if (!sameRuns) this.coverageRevision++;
     this.batches.length = 0;
     this.batchSegments.length = 0;
-    this.spanOrdered = true;
     this.instanceCount = 0;
     this.culledSegmentCount = 0;
     this.culledFillCount = 0;
@@ -394,7 +399,10 @@ export class VectorOrderedBatches {
     // final order. No intermediate instance copy or per-run array views.
     // The scheduler includes coarse text bounds; LOD retains the same safe
     // batching as exact glyphs without moving overlapping paints out of order.
-    const order = this.scheduler?.schedule(this.visiblePaints) ?? this.visiblePaints;
+    // Paints are taken in span order, so batches stay in span order even where
+    // the graph moved a root paint ahead of a composite, or nothing schedules.
+    const paints = orderRunsBySpan(this.visiblePaints, this.segments);
+    const order = this.scheduler?.schedule(paints) ?? paints;
     for (const runIndex of order) {
       const run = this.sourceRuns[runIndex];
       const segment = this.segments ? this.segments[runIndex] : 0;

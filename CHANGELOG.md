@@ -8,6 +8,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ### Added
 
+- Native and Three.js renderers accept `paintOrdering: "strict"` for documents
+  where subpixel paint order matters. It keeps full coverage margins at every
+  zoom and keeps paints on their original side of compositing effects. The
+  default `"auto"` still favors fewer draws in large overviews. Stroke and
+  text detail settings remain independent.
 - The native and Three.js viewers enable **Cache shaders** by default to reuse
   WebGL programs and WebGPU pipelines across documents. Disable it in Settings
   to save GPU memory. Library users still opt in explicitly.
@@ -16,12 +21,188 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   checks. The API guide covers warm-up, opt-in caching and cleanup.
   Reported in #18 by @Benoitkab.
 
+### Changed
+
+- Open multipage PDFs and HEPs with **Fit Page** selected in the native and
+  Three.js viewers. Single-page documents keep their previous default.
+- Draw consecutive images with native WebGL's multi-texture batches in native
+  WebGPU and in both Three.js backends. Whole images that paint one after
+  another share one draw of up to 14 textures and 512 images, each keeping its
+  own clip, opacity and paint position. Three.js WebGL keeps 13 textures with
+  shared page transforms. In the 1023-page ISO 32000-2 sponsored edition's
+  overview, Three.js WebGL's 260 image draws become 43. Batches never cross a
+  vector paint, blend mode or compositor span. Refined pixels update their
+  batch in place. Monochrome, compressed, tiled, repeated and blended images
+  still draw on their own, as do nearest-filtered images in Three.js. Native
+  WebGPU batches fewer textures on devices that sample fewer than 16 per shader
+  stage. Native WebGPU draws images individually until the batch pipeline
+  passes validation and grows each instance buffer as its batches grow.
+  Three.js also keeps individual images visible while checking WebGL linkage
+  or WebGPU pipeline creation. Failed checks warn and retry smaller batches
+  down to individual images. Page views share checks until the WebGL context
+  is lost or the WebGPU device changes.
+- Spend less CPU per composited Three.js frame. The compositor reuses cached
+  draw selections for recorded paint spans without re-checking every run, or
+  the instance data of a batch it draws whole, and keeps doing so after the set
+  of batches changes, for example when image batches are rebuilt; before, every
+  later frame compared each span's runs again. It skips empty batches, such as
+  exact text that coarse text replaces, before selecting from them; these made
+  other spans recompute their selections every frame, which the new
+  `three.geometrySelections` counter reports. Only image and gradient paints
+  are tested against the view each frame. WebGL and WebGPU batches draw without
+  being added to and removed from a scene; WebGPU adds them only when its
+  private pass falls back to Three's full render. Programs that share the clip
+  store or page tables keep those textures on the same units, so switching
+  programs rebinds fewer textures.
+- Bind far fewer textures when Three.js WebGL alternates between fills,
+  strokes and text. Each such layer now reads its float data stores from one
+  packed texture instead of up to eight. Text layers sharing a font's glyph
+  outlines share one packed copy of them. Each store's offset is a separate
+  vector uniform, which Three does not re-send while it is unchanged. In the
+  ISO 32000-2 overview, texture rebinds drop from about 2,400 to 1,000 per
+  frame. Fills, strokes and text rebind 1–2.7 textures per draw instead of
+  6–7.5. Steady-state draw submission takes about 17% less CPU time, measured
+  in headless Chrome on WSL's D3D12 path. Values and rendering are unchanged. Stores are uploaded straight from their existing arrays, so CPU
+  memory does not grow. GPU memory grows only by the gaps between packed stores,
+  0.8% of texture allocations in that document. Load-memory diagnostics count
+  the packed textures instead of the stores they replace. Renderers that
+  missed edits or lack partial texture updates refresh the whole changed
+  store. WebGPU is unchanged.
+- Batch more of a composited book's content together. A transparency group or
+  a paint with its own blend mode ends the stretch of paints that can share
+  batched draws, so a handful of them scattered through a book split every
+  page's content into separate, separately batched stretches. In documents of
+  at least 1024 paints, top-level paints now move ahead of top-level composites
+  on other pages that they cannot reach, so they join one stretch. Paints that
+  overlap a composite, with the margin the draw scheduler already keeps around
+  each page, stay after it, as does everything after a paint whose extent is
+  unknown. The ISO 32000-2 overview has 13 Multiply paints and 3 transparency
+  groups, each on its own page. Its Three.js frames drop from 361 draws to 242,
+  and draw submission takes about 20% less CPU time, measured in headless
+  Chrome on WSL's D3D12 path. The native plans' vector draws drop from 276 to
+  171. Rendering is unchanged while the largest page is at least 256 pixels on
+  screen. Below that, only paints a fraction of a pixel apart can swap order,
+  as the scheduler already allows. At the ISO overview, 39 pixels change by at
+  most 5 of 255 levels. Scenes eligible for Vector LOD overview levels keep
+  their order. Clipped hairlines keep their place when their antialiased
+  edges can touch a composite. Custom paint graphs that reverse paints
+  within a span keep that order even when temporary colours change.
+- Stop composited Three.js documents from stalling while panning past page
+  edges. The compositor rebuilt its paint plan, and every span's batch lookup
+  with it, whenever an image or gradient left the view or a batch emptied; on
+  the ISO 32000-2 overview this cost 16–31 ms frames. It now keeps the plan
+  while the plan still holds every paint that draws. The extra paints are off
+  screen or in empty batches, so the output is unchanged. The plan is rebuilt
+  when a paint it lacks comes into view, or once more than half of its paints
+  draw nothing. Native renderers keep rebuilding on every change, because their
+  draw plans only cover the paints they selected.
+- Plan image resolution without allocating on every frame. Both renderers
+  replan every image's display size each frame; unchanged sizes now return the
+  previous plan directly instead of building a key from every image. Three.js
+  also stops building a resource record for every image on each frame; it
+  reads an image's resident size only when that image's plan changes.
+- Prepare only the page views that the first view can reach before showing a
+  composited document in a Three.js page layout. Shader preparation prepared
+  every page view and waited for a paint after each one. For the 1023-page ISO
+  32000-2 sponsored edition's Reader layout, Three.js WebGPU created 21,771
+  textures and 7,018 geometries before the first frame; it now creates 27 and
+  7. Loading it took 79 s instead of 42 s in headless Chrome with SwiftShader
+  WebGPU. The other pages prepare when they first come into view, as they
+  already did while scrolling. Three.js WebGL only linked shared programs per
+  page, so its load time barely changes.
+- Draw only the page backgrounds near the view in native WebGPU, as native
+  WebGL already does. WebGPU instanced every page rectangle of the document in
+  each frame and left offscreen pages to the GPU's clipping. Zoomed into the
+  1023-page ISO 32000-2 sponsored edition, it now draws the 2 pages in view
+  instead of 1023. The rectangles are uploaded again only when the set of
+  visible pages changes, so camera motion over the same pages reuses them.
+
 ### Fixed
 
+- Open PDFs with embedded TrueType subsets whose format 4 `cmap` subtable
+  declares a length past the end of the `cmap` table, instead of failing with
+  "The sfnt format 4 cmap is malformed". Like FreeType, the length is now
+  bounded to the table, and a `font.sfnt-cmap-length-clamped` warning reports
+  it. Subtables whose arrays are actually cut off are still refused.
+- Open PDFs with `/Zoom`, `/User` or `/Language` View usage categories, including
+  the ISO 32000-2 sponsored edition (#17). Native and Three.js viewers follow
+  `/Zoom` ranges until a manual layer choice overrides them. Reset restores
+  automatic visibility. Re-export older HEP files from the PDF to include
+  the ranges. Invalid ranges warn and retain the configured state. `/User`
+  and `/Language` still emit `optional-content.usage-category-ignored`. A
+  `/View` recommendation in the same application still applies.
+- Draw long documents with a few transparency groups or blend modes far more
+  cheaply when many pages are visible. In the 1023-page ISO 32000-2 sponsored
+  edition, six groups and twelve blend-mode paints turned off text LOD for the
+  whole document, so the overview drew all 2.1 million glyphs exactly. The
+  paint scheduler also gave up on documents with that many pages and paints,
+  which left about 11,800 draws per frame. Native WebGL and WebGPU and the
+  Three.js integration now apply text LOD in documents with transparency
+  groups, including soft-mask contents and single knockout objects. A coarse
+  run that spans several knockout objects draws with the object holding its
+  first glyph. The page scheduler now handles any page count, in every
+  renderer. At 1920×1080 with all pages in view, the native draw plan selects
+  77,104 text instances across 171 vector batches including fills and strokes.
+  Native WebGL also releases the previous document's text selection on load.
+- Vertically center the selected text in the Reader toolbar's Layout dropdown
+  in both viewers and show a pointer cursor over its options. Browsers that
+  support customizable selects (`appearance: base-select`) draw the list in the page,
+  styled like the toolbar. Other browsers keep their native list, where an
+  option's cursor cannot be styled.
+- Make the opt-in `test:conversion` and `test:browser` suites pass again; three
+  of their checks had gone stale. JPEG 2000 storage took the last free
+  raster-layer flag bit, so the corrupt-HEP case now sets two storage kinds at
+  once. A miscounted raster manifest now keeps its per-layer interpolation
+  string the same length, so the table-count check rejects it. Three.js fill
+  culling uploads instance indices only when the visible list changes, so its
+  test now culls one of two squares instead of keeping a lone visible one.
+- Scroll Three.js page layouts, such as the default Reader, smoothly in
+  documents that need paint compositing. These documents cannot share a page
+  batch, so every page view prepared and drew its own frame, even far outside
+  the view. In the 1023-page ISO 32000-2 sponsored edition, scrolling Reader
+  took about 2,200 draws and 120 ms of CPU per frame in Chrome on Windows. A
+  page view now skips its frame and leaves the host scene when its page, its
+  paint bounds and its coarse text all lie outside the view by more than 2
+  pixels plus half the configured minimum stroke width. It keeps its pipeline,
+  compositor and textures, and raster memory planning still covers it.
+  That Reader view now takes 8 draws and a median
+  4.2 ms of CPU per frame on Windows. As in the shared page batch, unmoved page
+  views also reuse their transforms, and pages already outside the view are
+  not taken out of the scene again. That cut the per-page work from 3.2 to
+  1.8 ms per frame in headless Chrome on WSL's D3D12 path. The document's
+  frame statistics (`getRenderedStrokeSegmentCount`, `getTextInstanceStats`
+  and `getNativeDrawStats`) count only the page views drawn in the last frame.
+  Content that a page view attaches during Three's render follows the page in
+  that same frame, also when the page moved while out of view. Before, a
+  page's first frame could use stale positions.
+- Stop stalling Three.js WebGL when the first page view with mixed fill and
+  stroke batches appears. Each view linked a probe of the mixed shader
+  synchronously. Layers drawn together, such as a document's page views, now
+  share one probe per WebGL context and shader source, even while the first
+  link is pending. With **Cache shaders**, later documents reuse it too.
+  Where `KHR_parallel_shader_compile` is available, the probe runs without
+  blocking. Ordinary draws continue until the probe and Three's own
+  compilation finish.
+- Show the pages of documents that need paint compositing in Three.js WebGPU
+  page layouts. Depending on the camera distance, whole pages stayed blank:
+  the default Reader view of the 1023-page ISO 32000-2 sponsored edition was
+  gray, and so were zoomed-in, tilted views of its later pages. 0.2.6 behaved
+  the same. Before its paints, each such page view draws a depth-only page
+  rectangle that must stay just behind them. three.js/WebGPU multiplies the
+  model-view matrix in float32 and maps depth to [0, 1], so the rectangle could
+  land in front of the paints and hide them. Far from the scene origin, that
+  error exceeded any small depth offset. WebGPU page views now project the
+  rectangle with their paints' own data-to-clip matrix, which keeps it behind
+  them at every distance and tilt tested. WebGL computes that product on the
+  CPU in float64 and keeps three.js's projection. Changes to the rectangle's
+  depth writing, polygon offset or transparency now also reach WebGPU's cached
+  pipeline. Before, only WebGL applied them. A page keeps its depth material
+  across temporary switches to a textured page and disposes it once.
 - Check the Three.js mixed vector shader on each WebGL context that draws a
   layer, not only the first, and again after a lost context is restored. Each
   context is checked once, so a document shown in two renderers, such as a
-  main view and a minimap, does not recompile the check every frame.
+  main view and a minimap, does not recompile the check every frame. A context
+  lost during compilation can retry after restoration.
 
 ## [0.2.6] - 2026-12-17
 

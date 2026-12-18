@@ -8,6 +8,7 @@ import { patchThreeEditorPreviewTexture } from "./threeEditorPreview";
 import type { EditorPreviewSceneUpdate, EditorPreviewTexel } from "./editorPreviewSceneUpdate";
 import { acquireThreeVectorClipTexture, initializeThreeVectorClip } from "./threeVectorClips";
 import { ThreeVectorDrawRuns } from "./threeVectorDrawRuns";
+import { bindThreePackedData, ThreePackedDataTextures } from "./threePackedDataTextures";
 import type { ThreeVectorDrawPlan } from "./threeVectorDrawPlan";
 import * as THREE from "three";
 
@@ -50,6 +51,11 @@ interface TextLayerOptions {
    * LOD appends an analytic solid-square glyph after this prefix.
    */
   rasterAtlasGlyphCount?: number;
+  /**
+   * WebGL: read the float stores from packed textures (see
+   * `threePackedDataTextures.ts`). Defaults to true.
+   */
+  packDataTextures?: boolean;
 }
 
 interface ViewportPixels {
@@ -80,6 +86,8 @@ export class ThreeMaterialTextLayer {
   private readonly textGlyphSegmentTextureB: THREE.DataTexture;
   private readonly textRasterAtlasTexture: THREE.DataTexture;
   private readonly glyphResources: SharedGlyphResources;
+  /** The WebGL material's packed instance and glyph meta stores; null for WebGPU or when packing is off. */
+  private readonly packedData: ThreePackedDataTextures | null = null;
 
   private readonly viewportUniform: THREE.Vector2;
   private readonly cameraCenterUniform: THREE.Vector2;
@@ -261,24 +269,41 @@ export class ThreeMaterialTextLayer {
       this.webGpuState = state;
       material = state.material;
     } else {
+      const stores = {
+        uTextInstanceTexA: this.textInstanceTextureA,
+        uTextInstanceTexB: this.textInstanceTextureB,
+        uTextGlyphMetaTexA: this.textGlyphMetaTextureA,
+        uTextGlyphMetaTexB: this.textGlyphMetaTextureB,
+        uTextGlyphRasterMetaTex: this.textGlyphRasterMetaTexture
+      };
+      const glyphStores = {
+        uTextGlyphSegmentTexA: this.textGlyphSegmentTextureA,
+        uTextGlyphSegmentTexB: this.textGlyphSegmentTextureB
+      };
+      const pack = options.packDataTextures !== false;
+      const packed = this.packedData = pack
+        ? new ThreePackedDataTextures("Text", Object.entries(stores).map(([name, texture]) => ({ name, texture })))
+        : null;
+      // Glyph outlines are shared by every text layer of the glyph store, so
+      // their packed texture is too.
+      const glyphPacked = pack ? glyphPackedData(this.glyphResources, glyphStores) : null;
+      const packs = [packed, glyphPacked].filter((entry): entry is ThreePackedDataTextures => entry !== null);
+      const shader = (source: string) => packs.reduce((result, entry) => entry.rewrite(result), source);
+      const storeUniforms = (entries: Record<string, THREE.DataTexture>, entryPack: ThreePackedDataTextures | null) =>
+        entryPack ? entryPack.uniforms : Object.fromEntries(Object.entries(entries).map(([name, value]) => [name, { value }]));
       material = new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3,
-        vertexShader: normalizeThreeRawShaderSource(CORE_TEXT_VERTEX_SHADER_SOURCE),
-        fragmentShader: normalizeThreeTextRawFragmentShaderSource(CORE_TEXT_FRAGMENT_SHADER_SOURCE),
+        vertexShader: shader(normalizeThreeRawShaderSource(CORE_TEXT_VERTEX_SHADER_SOURCE)),
+        fragmentShader: shader(normalizeThreeTextRawFragmentShaderSource(CORE_TEXT_FRAGMENT_SHADER_SOURCE)),
         transparent: false,
         depthTest: false,
         depthWrite: false,
         side: THREE.DoubleSide,
         toneMapped: false,
         uniforms: {
-          uTextInstanceTexA: { value: this.textInstanceTextureA },
-          uTextInstanceTexB: { value: this.textInstanceTextureB },
+          ...storeUniforms(stores, packed),
+          ...storeUniforms(glyphStores, glyphPacked),
           uTextInstanceTexC: { value: this.textInstanceTextureC },
-          uTextGlyphMetaTexA: { value: this.textGlyphMetaTextureA },
-          uTextGlyphMetaTexB: { value: this.textGlyphMetaTextureB },
-          uTextGlyphRasterMetaTex: { value: this.textGlyphRasterMetaTexture },
-          uTextGlyphSegmentTexA: { value: this.textGlyphSegmentTextureA },
-          uTextGlyphSegmentTexB: { value: this.textGlyphSegmentTextureB },
           uTextRasterAtlasTex: { value: this.textRasterAtlasTexture },
           uTextInstanceTexSize: {
             value: new Int32Array([instanceTextureSize.width, instanceTextureSize.height])
@@ -301,6 +326,7 @@ export class ThreeMaterialTextLayer {
           uVectorOverride: { value: this.vectorOverrideUniform }
         }
       });
+      bindThreePackedData(material, packs);
     }
     configureStraightAlphaBlending(material);
 
@@ -639,6 +665,7 @@ export class ThreeMaterialTextLayer {
     this.textGlyphMetaTextureA.dispose();
     this.textGlyphMetaTextureB.dispose();
     this.textGlyphRasterMetaTexture.dispose();
+    this.packedData?.dispose();
     releaseGlyphResources(this.glyphResources);
   }
 }
@@ -656,6 +683,8 @@ interface SharedGlyphResources {
   readonly atlasTexture: THREE.DataTexture;
   readonly segmentTextureA: THREE.DataTexture;
   readonly segmentTextureB: THREE.DataTexture;
+  /** The segment stores packed for WebGL materials; created by the first such material. */
+  packedData: ThreePackedDataTextures | null;
   users: number;
 }
 
@@ -683,7 +712,7 @@ function acquireGlyphResources(scene: VectorScene, rasterAtlasGlyphCount: number
   const glyphMetaB = key.metaB.slice(0, key.glyphCount * 4);
   writeTextGlyphInkDensities(key.glyphCount, key.metaA, glyphMetaB, key.segmentsA, key.segmentsB);
   const entry: SharedGlyphResources = {
-    key, atlas, glyphMetaB, users: 1,
+    key, atlas, glyphMetaB, users: 1, packedData: null,
     atlasTexture: atlas ? createRasterAtlasTexture(atlas.alpha, atlas.width, atlas.height) : createRasterAtlasTexture(new Uint8Array([0]), 1, 1),
     segmentTextureA: createFloatTexture(key.segmentsA, key.segmentCount, segmentTextureSize.width, segmentTextureSize.height),
     segmentTextureB: createFloatTexture(key.segmentsB, key.segmentCount, segmentTextureSize.width, segmentTextureSize.height)
@@ -691,6 +720,11 @@ function acquireGlyphResources(scene: VectorScene, rasterAtlasGlyphCount: number
   entries.push(entry);
   sharedGlyphResources.set(key.segmentsA, entries);
   return entry;
+}
+
+function glyphPackedData(entry: SharedGlyphResources, stores: Record<string, THREE.DataTexture>): ThreePackedDataTextures {
+  return entry.packedData ??= new ThreePackedDataTextures("TextGlyph",
+    Object.entries(stores).map(([name, texture]) => ({ name, texture })));
 }
 
 function rasterAtlasGlyphCountFor(scene: VectorScene, options: TextLayerOptions): number {
@@ -701,6 +735,7 @@ function rasterAtlasGlyphCountFor(scene: VectorScene, options: TextLayerOptions)
 function releaseGlyphResources(entry: SharedGlyphResources): void {
   if (--entry.users > 0) return;
   entry.atlasTexture.dispose(); entry.segmentTextureA.dispose(); entry.segmentTextureB.dispose();
+  entry.packedData?.dispose();
   const entries = sharedGlyphResources.get(entry.key.segmentsA);
   const index = entries?.indexOf(entry) ?? -1;
   if (index >= 0) entries!.splice(index, 1);

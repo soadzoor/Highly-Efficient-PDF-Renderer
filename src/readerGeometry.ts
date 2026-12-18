@@ -3,6 +3,13 @@ export const READER_PAGE_GAP = 16;
 export const READER_MARGIN = 24;
 export const READER_ACTUAL_SIZE_ZOOM = 96 / 72;
 
+/** Native camera zoom counts backing pixels per PDF unit. PDF Zoom uses actual size as 1. */
+export function canvasMagnification(canvas: HTMLCanvasElement | OffscreenCanvas, zoom: number): number {
+  const width = "clientWidth" in canvas ? canvas.clientWidth : 0;
+  const pixelRatio = width > 0 ? canvas.width / width : 1;
+  return zoom / pixelRatio / READER_ACTUAL_SIZE_ZOOM;
+}
+
 export interface ReaderCameraView { centerX: number; centerY: number; zoom: number }
 export interface ReaderView extends ReaderCameraView { width: number; height: number }
 export interface ReaderMetrics {
@@ -72,6 +79,10 @@ export function readerRestoreAnchor(rects: Float32Array, anchor: ReaderAnchor, z
   const i = Math.max(0, Math.min(rects.length / 4 - 1, anchor.pageIndex)) * 4;
   return { centerX: rects[i] + anchor.x * (rects[i + 2] - rects[i]),
     centerY: rects[i + 1] + anchor.y * (rects[i + 3] - rects[i + 1]), zoom };
+}
+
+export function readerInitialFit(rects: Float32Array): "width" | "page" {
+  return rects.length > 4 ? "page" : "width";
 }
 
 export function readerFitZoom(rects: Float32Array, index: number, width: number, height: number,

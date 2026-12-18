@@ -66,9 +66,26 @@
 
 .reader-toolbar button { cursor: pointer; white-space: nowrap; }
 .reader-toolbar select { cursor: pointer; }
+.reader-toolbar .reader-layout { padding-block: 0; }
 .reader-toolbar button:hover, .reader-toolbar button[aria-pressed="true"] { background: #e2e8f0; }
 .reader-toolbar button:disabled { opacity: .45; cursor: default; }
 .reader-toolbar select:disabled { cursor: default; }
+/* Native select popups ignore option cursors; the customizable select renders its options in-page. */
+@supports (appearance: base-select) {
+  .reader-toolbar .reader-layout, .reader-toolbar .reader-layout::picker(select) { appearance: base-select; }
+  .reader-toolbar .reader-layout { display: inline-flex; align-items: center; gap: 6px; }
+  .reader-toolbar .reader-layout::picker(select) {
+    margin-block: 2px;
+    padding: 4px;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    background: #fff;
+    color: #1f2937;
+    box-shadow: 0 4px 12px #0f172a26;
+  }
+  .reader-toolbar .reader-layout option { padding: 5px 8px; border-radius: 3px; cursor: pointer; }
+  .reader-toolbar .reader-layout option:hover, .reader-toolbar .reader-layout option:focus-visible { background: #e2e8f0; }
+}
 .reader-toolbar input { text-align: center; }
 .reader-toolbar .reader-page-number { width: 58px; }
 .reader-toolbar .reader-zoom { width: 66px; }

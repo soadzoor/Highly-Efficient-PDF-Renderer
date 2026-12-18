@@ -3,7 +3,7 @@ import type { RendererApi, ViewStateUpdateOptions } from "./rendererTypes";
 import type { ViewState } from "./webGlPdfRenderer";
 
 const CONFIG_METHODS = new Set([
-  "setFrameListener", "setInteractionViewportProvider", "setRasterRenderingEnabled",
+  "setFrameListener", "setMagnificationListener", "setInteractionViewportProvider", "setRasterRenderingEnabled",
   "setRasterTextureResidency", "setFillRenderingEnabled", "setStrokeRenderingEnabled",
   "setTextRenderingEnabled", "setMixedVectorBatchingEnabled", "setVectorLodMode", "setTextLodMode", "setStrokeCurveEnabled", "setMinimumStrokeWidth",
   "setTextVectorOnly", "setPageBackgroundColor", "setVectorColorOverride",

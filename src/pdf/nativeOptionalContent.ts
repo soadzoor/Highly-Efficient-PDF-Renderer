@@ -15,6 +15,8 @@ import type { OptionalContentCondition, OptionalContentOrderNode, SceneOptionalC
 
 export const NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES = Object.freeze({
   HiddenDefault: "optional-content.hidden",
+  IgnoredUsageCategory: "optional-content.usage-category-ignored",
+  InvalidZoom: "optional-content.invalid-zoom",
   MissingCatalog: "optional-content.missing-catalog",
   MissingCatalogGroup: "optional-content.missing-catalog-group",
   MissingCatalogGroups: "optional-content.missing-catalog-groups",
@@ -117,6 +119,7 @@ interface GroupDraft {
   readonly name: string;
   readonly intents: readonly string[];
   readonly usage: PdfValue | undefined;
+  zoom?: { min: number; max?: number };
   configuredVisible: boolean;
   usedInDefaultView: boolean;
   defaultVisible: boolean;
@@ -184,6 +187,7 @@ export class NativeOptionalContentRegistry {
   private missingCatalog: "properties" | "groups" | null = null;
   private diagnosedMissingCatalog = false;
   private readonly diagnosedUnresolvedMetadataProperties = new Set<string>();
+  private readonly diagnosedIgnoredUsageCategories = new Set<string>();
   private nextDirectIdentity = 0;
   private initialization: Promise<this> | null = null;
   private operationTail: Promise<void> = Promise.resolve();
@@ -417,7 +421,8 @@ export class NativeOptionalContentRegistry {
     const remapOrder = (nodes: readonly OptionalContentOrderNode[]): OptionalContentOrderNode[] => nodes.map(node => ({ ...node,
       ...(node.kind === "group" ? { groupId: identity(node.groupId) } : {}), ...(node.children ? { children: remapOrder(node.children) } : {}) }));
     return { groups: this.groupDrafts.map(group => ({ id: identity(group.identity), name: group.name,
-      defaultVisible: group.defaultVisible, usedInView: group.usedInDefaultView, locked: locked.has(group.identity) })),
+      defaultVisible: group.defaultVisible, usedInView: group.usedInDefaultView, locked: locked.has(group.identity),
+      ...(group.zoom ? { zoom: group.zoom } : {}) })),
       conditions: conditions.map(condition => condition.kind === "group" ? { ...condition, groupId: identity(condition.groupId) } : condition),
       order: remapOrder(order), radioGroups: radioGroups.map(ids => ids.map(identity)) };
   }
@@ -812,13 +817,17 @@ export class NativeOptionalContentRegistry {
         `/D /AS[${applicationIndex}] /Category`,
         signal
       );
-      if (categories.length === 0) continue;
-      const unsupportedCategory = categories.find((category) => category !== "View");
-      if (unsupportedCategory !== undefined) {
-        throw unsupportedOptionalContent(
-          `Optional-content View usage category /${unsupportedCategory} requires external viewer context.`
-        );
+      // Retain Zoom for the viewer. User and Language require external context.
+      for (const category of categories) {
+        if (category !== "View" && category !== "Zoom") this.emitIgnoredUsageCategory(category, activeGroups.length);
       }
+      if (categories.includes("Zoom")) {
+        for (const group of activeGroups) {
+          signal?.throwIfAborted();
+          await this.readZoomUsage(group, signal);
+        }
+      }
+      if (!categories.includes("View")) continue;
 
       for (const group of activeGroups) {
         signal?.throwIfAborted();
@@ -833,7 +842,47 @@ export class NativeOptionalContentRegistry {
     }
     for (const [groupIndex, recommendation] of recommendations) {
       this.groupDrafts[groupIndex].configuredVisible = recommendation;
+      // All applicable recommendations must agree before Zoom can turn a layer on.
+      if (!recommendation) this.groupDrafts[groupIndex].zoom = undefined;
     }
+  }
+
+  private async readZoomUsage(group: GroupDraft, signal?: AbortSignal): Promise<void> {
+    if (group.usage == null || group.zoom) return;
+    try {
+      const usage = await this.resolveDictionary(group.usage, signal, "Optional-content /Usage");
+      if (usage.get("Zoom") == null) return;
+      const zoom = await this.resolveDictionary(usage.get("Zoom")!, signal, "Optional-content /Usage /Zoom");
+      const lower = await this.resolver.resolveValue(zoom.get("min"), signal);
+      const min = lower ?? 0;
+      const max = await this.resolver.resolveValue(zoom.get("max"), signal);
+      if ((lower == null && max == null) || typeof min !== "number" || !Number.isFinite(min) || min < 0 ||
+          (max != null && (typeof max !== "number" || !Number.isFinite(max) || max <= min))) {
+        throw invalidOptionalContent("Invalid optional-content magnification range.");
+      }
+      group.zoom = max == null ? { min } : { min, max };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof PdfError && error.code === "resource-limit") throw error;
+      const diagnostic: PdfDiagnostic = { code: NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.InvalidZoom, severity: "warning",
+        message: "Invalid optional-content Zoom usage. Keeping the configured layer state.",
+        details: { group: group.identity } };
+      this.diagnostics.push(diagnostic);
+      this.onDiagnostic?.(diagnostic);
+    }
+  }
+
+  private emitIgnoredUsageCategory(category: string, groupCount: number): void {
+    if (this.diagnosedIgnoredUsageCategories.has(category)) return;
+    this.diagnosedIgnoredUsageCategories.add(category);
+    const diagnostic: PdfDiagnostic = Object.freeze({
+      code: NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory,
+      severity: "warning",
+      message: `Optional-content View usage category /${category} depends on viewer context and was ignored; its layers keep their configured default state.`,
+      details: Object.freeze({ event: "View", category, groupCount })
+    });
+    this.diagnostics.push(diagnostic);
+    this.onDiagnostic?.(diagnostic);
   }
 
   private async readViewUsageRecommendation(

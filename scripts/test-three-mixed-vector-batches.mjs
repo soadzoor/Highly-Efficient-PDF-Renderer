@@ -22,6 +22,7 @@ try {
   const { composeVectorScenesInGrid } = await import("../src/pdfVectorExtractor.ts");
   const { OptionalContentController } = await import("../src/optionalContent.ts");
   const { createThreePdfObject } = await import("../src/threePdfObject.ts");
+  const { getThreePackedData } = await import("../src/threePackedDataTextures.ts");
   const webGpu = await import("../src/threeWebGpuBackend.ts");
   const view = { cameraCenterX: 5, cameraCenterY: 5, zoom: 10 }, viewport = { width: 800, height: 600 };
   const camera = new THREE.OrthographicCamera(-40, 40, 30, -30, .1, 1000);
@@ -58,7 +59,8 @@ try {
     const common = { drawPlan: plan, vectorOverride: [0, 0, 0, 0], ...extra };
     const fill = new ThreeMaterialFillLayer(scene, common);
     const stroke = new ThreeMaterialStrokeLayer(scene, { ...common, strokeCurveEnabled: true });
-    const mixed = new ThreeMixedVectorLayer({ fill, stroke, materialBackend: extra.materialBackend ?? "webgl", webGpu });
+    const mixed = new ThreeMixedVectorLayer({ fill, stroke, materialBackend: extra.materialBackend ?? "webgl", webGpu,
+      onPrepared: extra.onPrepared });
     const roots = [fill.mesh, stroke.mesh, mixed.group];
     const refresh = () => { mixed.restore(); fill.setVisible(true); stroke.setVisible(true);
       fill.updateFrame(view, viewport); stroke.updateFrame(view, viewport); };
@@ -90,8 +92,13 @@ try {
   assert.deepEqual(records(entry.mixed), Array.from({ length: 2048 }, (_, i) => [[i, i % 2 + 1, 0], [i, 0, 1]]).flat(),
     "mixed instances retain exact selected IDs, per-paint clips and interleaved source order");
   const mesh = entry.mixed.group.children[0], geometry = mesh.geometry, data = geometry.getAttribute("aVectorIndex").data;
-  assert.equal(mesh.material.uniforms.uSegmentStyleTex.value, entry.stroke.getMixedVectorResources().options.segmentStyleTexture);
-  assert.equal(mesh.material.uniforms.uFillSegmentTexA.value, entry.fill.getMixedVectorResources().options.fillSegmentTextureA);
+  const fillPack = entry.fill.getMixedVectorResources().packedData, strokePack = entry.stroke.getMixedVectorResources().packedData;
+  assert.deepEqual(getThreePackedData(mesh.material), [fillPack, strokePack], "mixed draws upload both layers' packed stores");
+  assert.equal(strokePack.store("uSegmentStyleTex"), entry.stroke.getMixedVectorResources().options.segmentStyleTexture);
+  assert.equal(fillPack.store("uFillSegmentTexA"), entry.fill.getMixedVectorResources().options.fillSegmentTextureA);
+  for (const pack of [fillPack, strokePack]) for (const [name, uniform] of Object.entries(pack.uniforms)) {
+    assert.equal(mesh.material.uniforms[name], uniform, `mixed materials borrow the layers' ${name}`);
+  }
   assert.equal(mesh.material.uniforms.uVectorClipIndex.value, -2);
   entry.mixed.setRenderingEnabled(false, true);
   assert.deepEqual(mesh.material.uniforms.uMixedVectorEnabled.value.toArray(), [1, 0]);
@@ -104,6 +111,11 @@ try {
   assert.match(mesh.material.vertexShader, /const int uFillClipBoundsEnabled = 0/);
   assert.doesNotMatch(mesh.material.vertexShader, /uniform highp sampler2D uFillSegmentTex[AB]/,
     "mixed vertices no longer bind a fill segment/index texture");
+  for (const name of ["uFillSegmentTexA", "uFillSegmentTexB"]) {
+    const read = `(${fillPack.offsetName(fillPack.placement(name).slot)},`;
+    assert(!mesh.material.vertexShader.includes(read), `mixed vertices leave packed ${name} reads to fragments`);
+    assert(mesh.material.fragmentShader.includes(read), `mixed fragments read ${name} from the packed store`);
+  }
   assert.match(mesh.material.vertexShader, /flat out ivec3 vMixedSegments/,
     "fill start/count/path addresses share one integer varying");
   assert.match(mesh.material.fragmentShader, /heprFillIndexedWinding\(vFillPathIndex/,
@@ -366,6 +378,85 @@ try {
       setThreeWebGLProgramRetention(failedHost, false);
       fallback.dispose();
     }
+  }
+
+  // Later layers with the same shaders, such as other pages, reuse a probe that linked on this context.
+  {
+    const first = layers(sceneOf()), second = layers(sceneOf()), shared = mockGl(undefined, { vertex: 11, fragment: 3, combined: 14 });
+    first.mixed.update(first.roots, { getContext: () => shared }, camera);
+    const links = shared.links;
+    assert.equal(second.mixed.group.children.length, 0);
+    second.mixed.update(second.roots, { getContext: () => shared }, camera);
+    assert.equal(second.mixed.group.visible, true, "an identically shaded layer mixes at once");
+    assert.equal(shared.links, links, "an identical shader is not probed again on the same context");
+    first.dispose(); second.dispose();
+  }
+
+  // With parallel compilation, neither the probe nor Three's program link stalls a frame.
+  {
+    let prepared = 0, compiles = 0, finishCompile;
+    const parallel = layers(sceneOf(), { onPrepared: () => prepared++ });
+    const parallelGl = Object.assign(mockGl(undefined, { vertex: 11, fragment: 3, combined: 14 }), {
+      complete: false, getExtension: name => name === "KHR_parallel_shader_compile" ? { COMPLETION_STATUS_KHR: 0x91b1 } : null });
+    const linkStatus = parallelGl.getProgramParameter;
+    parallelGl.getProgramParameter = (program, key) => key === 0x91b1 ? parallelGl.complete : linkStatus(program, key);
+    const asyncHost = { getContext: () => parallelGl, compileAsync(scene) {
+      compiles++; assert(scene.children.length > 0, "the mixed program compiles through stand-ins");
+      return new Promise(resolve => { finishCompile = resolve; });
+    } };
+    parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, false, "ordinary draws continue while the probe links");
+    assert.equal(activeSources(parallel).length, 8);
+    const sibling = layers(sceneOf());
+    sibling.mixed.update(sibling.roots, asyncHost, camera);
+    assert.equal(parallelGl.links, 1, "two pages appearing together share the in-flight probe");
+    assert.equal(activeSources(sibling).length, 8);
+    sibling.dispose();
+    parallelGl.complete = true;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(compiles, 1, "Three's program compiles asynchronously once the probe links");
+    assert.equal(parallelGl.live.size, 0, "the linked probe program is released");
+    parallel.refresh(); parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, false, "ordinary draws continue until Three's program is ready");
+    assert.equal(prepared, 0);
+    finishCompile();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(prepared, 1, "the host is asked for a frame once both links are ready");
+    parallel.refresh(); parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, true);
+    assert.equal(activeSources(parallel).length, 0, "the mixed draw then replaces the ordinary ones");
+    assert.equal(compiles, 1);
+    // A second renderer, such as a minimap, prepares its own context after an asynchronous first one.
+    const minimapGl = mockGl(undefined, { vertex: 11, fragment: 3, combined: 14 });
+    const minimapHost = { getContext: () => minimapGl };
+    parallel.refresh(); parallel.mixed.update(parallel.roots, minimapHost, camera);
+    assert.equal(minimapGl.links, 1, "the other context is probed once the first preparation settles");
+    assert.equal(parallel.mixed.group.visible, true);
+    parallel.refresh(); parallel.mixed.update(parallel.roots, asyncHost, camera);
+    assert.equal(parallel.mixed.group.visible, true, "returning to the first context needs no new preparation");
+    assert.equal(compiles, 1);
+    parallel.dispose();
+  }
+
+  // A context loss during the poll must not disable batching for the
+  // lifetime of the document. The restored context gets a fresh probe.
+  {
+    const page = layers(sceneOf());
+    const gl = Object.assign(mockGl(), { getExtension: () => ({ COMPLETION_STATUS_KHR: 0x91b1 }) });
+    const status = gl.getProgramParameter;
+    gl.getProgramParameter = (program, key) => key === 0x91b1 ? false : status(program, key);
+    const host = { getContext: () => gl };
+    page.mixed.update(page.roots, host, camera);
+    gl.canvas.dispatchEvent(new Event("webglcontextlost"));
+    gl.isContextLost = () => true;
+    await page.mixed.preparing;
+    assert.equal(gl.live.size, 0);
+    gl.isContextLost = () => false;
+    gl.getExtension = () => null;
+    page.refresh(); page.mixed.update(page.roots, host, camera);
+    assert.equal(gl.links, 2);
+    assert(page.mixed.group.visible);
+    page.dispose();
   }
 
   const gpu = layers(sceneOf(), { materialBackend: "webgpu", webGpu });

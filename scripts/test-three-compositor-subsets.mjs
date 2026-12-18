@@ -89,12 +89,16 @@ try {
 
     const proxy = compositor.proxies.get(source);
     // A scheduled mesh's LOD origins are immutable, but replacing the mapping
-    // must still invalidate selected rows and their companion attributes.
+    // (as a text batch does when text LOD selects into it) must still reach
+    // the existing proxy and invalidate selected rows and companion attributes.
     const replacementOrigins = origins.slice(); replacementOrigins[5] = 3;
-    proxy.origins = replacementOrigins;
+    source.userData.heprCanonicalOrigins = replacementOrigins;
     assert.deepEqual(frame().map(draw => draw.ids), [[10, 5], [12]]);
+    assert.equal(proxy.origins, replacementOrigins, "collection refreshes an existing proxy's origins");
     assert.deepEqual(frame().map(draw => draw.clips), [[1, 2], [8]]);
-    proxy.origins = origins;
+    source.userData.heprCanonicalOrigins = origins;
+    frame();
+    assert.equal(proxy.origins, origins);
 
     const mutableRun = [{ kind: "stroke", first: 3, count: 1 }];
     compositor.geometryForRuns(proxy, mutableRun, 0);
@@ -134,9 +138,11 @@ try {
     assert.equal(proxy.partialSelections[0], fullSnapshot,
       "unchanged full-source selections skip range sorting and membership work");
     replacement.getAttribute("aVectorClipIndex").needsUpdate = true;
+    replacement.instanceCount = 2;
     assert.equal(compositor.geometryForRuns(proxy, fullRun, 0), replacement);
-    assert.notEqual(proxy.partialSelections[0], fullSnapshot,
-      "changed full-source attribute versions invalidate the cached geometry selection");
+    assert.equal(proxy.partialSelections[0], fullSnapshot,
+      "a whole mesh stays whole when its instance data changes, without rechecking its attributes");
+    replacement.instanceCount = 3;
     fullRun[0].first = 9; fullRun[0].count = 1;
     assert.deepEqual(values(compositor.geometryForRuns(proxy, fullRun, 0), "aSegmentIndex"), [12],
       "a full selection that becomes a subset never reuses the full source");
@@ -157,7 +163,117 @@ try {
     assert.equal(disposals, 1);
     geometry.dispose(); replacement.dispose(); material.dispose(); targetA.dispose(); targetB.dispose();
   }
-  console.log("Three compositor frame slots, subset reuse, and cache invalidation passed");
+
+  // Sealed graph spans: reused by identity, still reordered by collect().
+  {
+    const { compositeScenePaintGraph } = await import("../src/scenePaintCompositor.ts");
+    const { createEmptyVectorScene } = await import("../src/emptyVectorScene.ts");
+    const scene = createEmptyVectorScene();
+    scene.drawRuns = [{ kind: "stroke", first: 3, count: 1 }, { kind: "stroke", first: 9, count: 1 }];
+    scene.paintGraph = { roots: [{ kind: "draw", runIndex: 0 }, { kind: "draw", runIndex: 1 }] };
+    const spans = [];
+    compositeScenePaintGraph(scene, { acquire: () => ({}), release() {}, clear() {}, copy() {}, pass() {},
+      draw: runs => spans.push(runs) }, {}, () => true, null);
+    assert.equal(spans.length, 1);
+    const [span] = spans;
+    assert.equal(span.length, 2, "non-contiguous strokes stay separate runs of one span");
+    const compositor = new ThreePaintCompositor("webgl", webGpu);
+    const material = new THREE.RawShaderMaterial();
+    const make = (first, renderOrder) => {
+      const mesh = new THREE.Mesh(makeGeometry([first], [0]), material);
+      mesh.renderOrder = renderOrder;
+      Object.assign(mesh.userData, { heprDrawRun: { kind: "stroke", first, count: 1 }, heprScheduled: true,
+        heprInstanceAttribute: "aSegmentIndex" });
+      return mesh;
+    };
+    const late = make(3, 2), early = make(9, 1);
+    compositor.collect([late, early]);
+    const lookup = compositor.proxiesForRuns(span);
+    assert.deepEqual(lookup.ordered.map(proxy => proxy.source), [early, late], "scheduled proxies follow render order");
+    assert(Object.isFrozen(lookup.byProxy.get(lookup.ordered[0])));
+    const profiler = new RenderPerformanceProfiler();
+    profiler.start({ gpu: false, maxFrames: 1 });
+    profiler.beginFrame();
+    withThreeRenderPerformance(profiler, () => {
+      compositor.collect([late, early]);
+      assert.equal(compositor.proxiesForRuns(span), lookup);
+      const proxy = lookup.ordered[0];
+      const runs = lookup.byProxy.get(proxy);
+      const selected = compositor.geometryForRuns(proxy, runs, 0);
+      assert.equal(proxy.partialSelections[0].sealedRuns, runs, "a sealed run list identifies its selection");
+      assert.equal(compositor.geometryForRuns(proxy, runs, 0), selected);
+    });
+    profiler.endFrame();
+    const counters = profiler.getReport().counters;
+    profiler.dispose();
+    assert.equal(counters["three.cachedProxyLookups"].total, 1);
+    assert.equal(counters["three.cachedGeometrySelections"].total, 1);
+    // A changed batch set rebuilds every lookup with new sealed lists for the
+    // same runs. The cached selection adopts the new list, so later frames
+    // recognise it by identity instead of comparing every run again.
+    const extra = make(20, 3);
+    compositor.collect([late, early, extra]);
+    const rebuilt = compositor.proxiesForRuns(span);
+    assert.notEqual(rebuilt, lookup, "a changed batch set rebuilds sealed lookups");
+    {
+      const proxy = rebuilt.ordered[0];
+      const runs = rebuilt.byProxy.get(proxy);
+      const selected = proxy.selectionGeometries[0];
+      assert.notEqual(proxy.partialSelections[0].sealedRuns, runs);
+      assert.equal(compositor.geometryForRuns(proxy, runs, 0), selected, "a rebuilt lookup keeps the cached selection");
+      assert.equal(proxy.partialSelections[0].sealedRuns, runs, "the cached selection adopts the rebuilt sealed list");
+    }
+    late.renderOrder = 0;
+    compositor.collect([late, early]);
+    assert.deepEqual(compositor.proxiesForRuns(span).ordered.map(proxy => proxy.source), [late, early],
+      "a collected render-order change invalidates sealed lookups");
+    compositor.dispose();
+    late.geometry.dispose(); early.geometry.dispose(); extra.geometry.dispose(); material.dispose();
+  }
+  // An empty batch spanning several paint spans (exact text that coarse text
+  // replaces) is skipped before selection, so it neither draws nor churns a
+  // slot's cached selection from one span to the next.
+  {
+    const compositor = new ThreePaintCompositor("webgl", webGpu);
+    const material = new THREE.RawShaderMaterial();
+    const make = (ids, ranges) => {
+      const mesh = new THREE.Mesh(makeGeometry(ids, ids.map(() => 0)), material);
+      Object.assign(mesh.userData, { heprDrawRun: { kind: "stroke", ...ranges[0] }, heprDrawRanges: ranges,
+        heprInstanceAttribute: "aSegmentIndex" });
+      return mesh;
+    };
+    const empty = make([3, 9], [{ first: 3, count: 1 }, { first: 9, count: 1 }]);
+    empty.geometry.instanceCount = 0;
+    const first = make([3], [{ first: 3, count: 1 }]), second = make([9], [{ first: 9, count: 1 }]);
+    const spanA = [Object.freeze({ kind: "stroke", first: 3, count: 1 })];
+    const spanB = [Object.freeze({ kind: "stroke", first: 9, count: 1 })];
+    const targetA = new THREE.RenderTarget(8, 8), targetB = new THREE.RenderTarget(8, 8);
+    const host = { autoClear: false, draws: [], setRenderTarget() {}, setScissorTest() {},
+      render(scene) { for (const mesh of scene.children) this.draws.push(values(mesh.geometry, "aSegmentIndex")); } };
+    compositor.renderer = host;
+    const frame = () => {
+      host.draws.length = 0;
+      compositor.collect([empty, first, second]);
+      compositor.draw(spanA, targetA, false); compositor.flush(targetA);
+      compositor.draw(spanB, targetB, false); compositor.flush(targetB);
+      return [...host.draws];
+    };
+    assert.deepEqual(frame(), [[3], [9]]);
+    const profiler = new RenderPerformanceProfiler();
+    profiler.start({ gpu: false, maxFrames: 1 });
+    profiler.beginFrame();
+    assert.deepEqual(withThreeRenderPerformance(profiler, frame), [[3], [9]]);
+    profiler.endFrame();
+    const counters = profiler.getReport().counters;
+    profiler.dispose();
+    assert.equal(counters["three.geometrySelections"]?.total ?? 0, 0, "warm frames recompute no selection");
+    assert.equal(counters["three.cachedGeometrySelections"].total, 2);
+    assert.equal(compositor.proxies.get(empty).partialSelections, undefined, "an empty batch is never selected from");
+    compositor.dispose();
+    for (const mesh of [empty, first, second]) mesh.geometry.dispose();
+    material.dispose(); targetA.dispose(); targetB.dispose();
+  }
+  console.log("Three compositor frame slots, subset reuse, empty batches, and cache invalidation passed");
 } finally { hooks.deregister(); }
 
 function makeGeometry(ids, clips) {

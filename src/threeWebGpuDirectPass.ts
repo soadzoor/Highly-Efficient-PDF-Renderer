@@ -111,8 +111,12 @@ export class ThreeWebGpuDirectPass {
   private readonly renderer: PrivateRenderer;
   constructor(renderer: PrivateRenderer) { this.renderer = renderer; }
 
-  /** Returns false when an unsupported host state uses Three's full render. */
-  render(scene: THREE.Scene, camera: THREE.Camera): boolean {
+  /**
+   * Draws `meshes`, by default the scene's children, in order into the bound
+   * target; meshes need not be in the scene. Returns false when an unsupported
+   * host state uses Three's full render, for which they join the scene.
+   */
+  render(scene: THREE.Scene, camera: THREE.Camera, meshes: readonly THREE.Object3D[] = scene.children): boolean {
     const renderer = this.renderer;
     const target = renderer.getRenderTarget();
     if (!supportedState(renderer) || !target || renderer.needsFrameBufferTarget ||
@@ -120,14 +124,19 @@ export class ThreeWebGpuDirectPass {
       target.textures.length !== 1 || scene.matrixWorldAutoUpdate || camera.matrixWorldAutoUpdate ||
       (camera as THREE.Camera & { isArrayCamera?: boolean }).isArrayCamera || scene.overrideMaterial ||
       scene.background || scene.backgroundNode || scene.environment || scene.environmentNode || scene.fog ||
-      scene.children.some(child => {
+      meshes.some(child => {
         const mesh = child as THREE.Mesh;
         if (!mesh.isMesh || mesh.children.length || mesh.frustumCulled || Array.isArray(mesh.material) ||
           (mesh as THREE.Mesh & { occlusionTest?: boolean }).occlusionTest) return true;
         const material = mesh.material as THREE.Material & { transmission?: number; transmissionNode?: unknown; lights?: boolean };
         return material.lights === true || (material.transmission ?? 0) > 0 || !!material.transmissionNode;
       })) {
-      renderer.render(scene, camera);
+      if (meshes === scene.children || meshes.length === 0) renderer.render(scene, camera);
+      else {
+        const list = [...meshes];
+        scene.add(...list);
+        try { renderer.render(scene, camera); } finally { scene.remove(...list); }
+      }
       return false;
     }
 
@@ -187,7 +196,7 @@ export class ThreeWebGpuDirectPass {
       // splits transitions between these lists, so its paint order is intact.
       for (let transparent = 0; transparent < 2; transparent++) {
         if (transparent ? !renderer.transparent : !renderer.opaque) continue;
-        for (const child of scene.children) {
+        for (const child of meshes) {
           const mesh = child as THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
           const material = mesh.material;
           if (Number(material.transparent) !== transparent || !mesh.visible ||

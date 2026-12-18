@@ -2,7 +2,8 @@ import { buildRasterRepeatInstances, validateRasterRepeat, type RasterRepeat } f
 import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMaterialBackend";
 import { bindRawPageTransform, type ThreePageTransforms } from "./threePageTransforms";
 import { createThreeMultiplyMaterial } from "./threeVectorMultiply";
-import { acquireThreeVectorClipTexture, initializeThreeVectorClip, createThreeVectorClipMaterial } from "./threeVectorClips";
+import { acquireThreeVectorClipTexture, initializeThreeVectorClip, createThreeVectorClipMaterial,
+  createThreeInstanceVectorClipMaterial } from "./threeVectorClips";
 import * as THREE from "three";
 import { createDefaultOptionalContentSnapshot, type OptionalContentSnapshot } from "./optionalContent";
 import { ScenePaintVisibility } from "./scenePaintVisibility";
@@ -33,19 +34,34 @@ import { monochromeRasterFragmentGlsl } from "./monochromeRasterWebGlShader";
 import { pagePlaceholderTime, pagePlaceholderVertexGlsl, pagePlaceholderFragmentGlsl } from "./pageLoadingPlaceholder";
 import { assessRasterCompression, type PreparedRasterCompression, type RasterCompressionFormat } from "./rasterCompression";
 import { ThreeRasterCompression } from "./threeRasterCompression";
+import { checkRasterBatch, rasterBatchContext } from "./threeRasterBatchPreparation";
 import { createThreeRasterTileTextures, markThreeRasterTextureForUpload, threeRasterTextureInfo } from "./threeRasterTextures";
 import {
   automaticRasterMemoryBudget,
   estimateRasterSourcePlanBytes,
   reportRasterMemoryBudget
 } from "./rasterMemoryBudget";
-import { RasterResolutionPlanner, type RasterResolutionView } from "./rasterResolution";
+import { RasterResolutionPlanner, type RasterResolutionResource, type RasterResolutionView } from "./rasterResolution";
 import { RasterResourceCache } from "./rasterResourceCache";
 import { prepareRasterPixels, finishRasterUpdateSteps, finishRasterUpdateStepsAsync, type RasterPreparationJob, type PreparedRasterPixels } from "./rasterPreparation";
 import { getThreeRenderPerformance } from "./threeRenderPerformance";
+import type { ThreeVectorDrawPlan } from "./threeVectorDrawPlan";
+import { vectorDrawRunRenderOrder } from "./threeVectorDrawRuns";
+import {
+  THREE_RASTER_TEXTURE_BATCH_INDEX_ATTRIBUTE,
+  createThreeRasterTextureBatchGeometry,
+  createThreeRasterTextureBatchMaterial,
+  setThreeRasterTextureBatchTextures,
+  splitThreeRasterTextureBatches,
+  threeRasterTextureBatchLimit,
+  threeRasterTextureBatchSlots,
+  type ThreeRasterTextureBatch
+} from "./threeRasterTextureBatches";
 
 interface RasterLayerOptions {
   pageTransforms?: ThreePageTransforms;
+  /** The PDF's shared submission order; with WebGL, consecutive images merge into multi-texture draws. */
+  drawPlan?: ThreeVectorDrawPlan;
   /** Current content of the same progressive document, before its replacement is installed. */
   previousLayer?: ThreeMaterialRasterLayer;
   /** Initial texture limit for tiling large images; see setMaxTextureSize. */
@@ -75,6 +91,26 @@ interface ResidentRasterLayerEntry extends RasterLayerEntry {
   resident: boolean;
   /** Canonical images only; strip batches have neither. */
   image?: RasterImageState;
+  /** Drawn by a multi-texture batch instead, and detached from the group meanwhile. */
+  textureBatched?: boolean;
+}
+
+/** A pooled batch program of either backend. */
+interface RasterTextureBatchMaterial {
+  material: THREE.Material;
+  setTextures(textures: readonly THREE.Texture[] | null): void;
+  /** WebGPU node uniforms; WebGL batches share the layer's uniform objects. */
+  webGpuState?: { zoomUniform: { value: number }; useLocalToClipUniform: { value: number } };
+}
+
+/** Images that draw consecutively, as one instanced draw sampling several textures. */
+interface RasterTextureBatchEntry {
+  mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.Material>;
+  material: RasterTextureBatchMaterial;
+  items: number[];
+  textures: THREE.Texture[];
+  /** Each item's texture slot. */
+  slots: number[];
 }
 
 interface RasterImageState {
@@ -156,6 +192,8 @@ export class ThreeMaterialRasterLayer {
   private memoryAllowance: number | undefined;
   private rasterResolutionView: RasterResolutionView | null = null;
   private rasterResolutionSources: RasterLayerSource[] | null = null;
+  /** Live views of each image's resources. `nextChange` reads them on every frame, and reads the byte count only for an image whose plan changes. */
+  private rasterResolutionResources: RasterResolutionResource[] = [];
   needsResolutionUpdate = false;
   private readonly rasterEntries: ResidentRasterLayerEntry[] = [];
   private readonly appliedRasterLayers: (RasterLayer | undefined)[];
@@ -168,6 +206,24 @@ export class ThreeMaterialRasterLayer {
   private maxTextureSize: number;
   private rasterTextureResidencyEnabled = false;
   private disposed = false;
+  private readonly drawPlan: ThreeVectorDrawPlan | undefined;
+  private readonly drawRuns: readonly VectorDrawRun[] | undefined;
+  /** The draw run of each canonical image, or null when sources do not keep canonical indices. */
+  private readonly rasterRunIndices: Int32Array | null = null;
+  private readonly textureBatches: RasterTextureBatchEntry[] = [];
+  private readonly textureBatchByItem = new Map<number, RasterTextureBatchEntry>();
+  /**
+   * By sampler count, kept for reuse: disposing every material of a program
+   * releases it, and the next rebuild would compile it again.
+   */
+  private readonly textureBatchMaterials = new Map<number, RasterTextureBatchMaterial[]>();
+  /** How many materials of each pool the current batches use. */
+  private readonly textureBatchMaterialsUsed = new Map<number, number>();
+  private textureBatchesDirty = true;
+  private textureBatchPlanVersion = -1;
+  private textureBatchingUnavailable = false;
+  private textureBatchContext?: object;
+  private readonly pendingBatchChecks = new Set<Promise<void>>();
 
   private readonly viewportUniform: THREE.Vector2;
   private readonly cameraCenterUniform: THREE.Vector2;
@@ -179,6 +235,8 @@ export class ThreeMaterialRasterLayer {
   constructor(scene: VectorScene, options: RasterLayerOptions) {
     this.pageTransforms = options.pageTransforms;
     this.webGpu = options.webGpu;
+    this.drawPlan = options.drawPlan;
+    this.drawRuns = scene.drawRuns;
     this.appliedRasterLayers = [...scene.rasterLayers];
     this.visibility = new ScenePaintVisibility(scene);
     this.snapshot = createDefaultOptionalContentSnapshot(scene);
@@ -189,11 +247,13 @@ export class ThreeMaterialRasterLayer {
     try {
       this.vectorClipIndices = Array(scene.rasterLayers.length).fill(-1);
       const rasterRuns: Array<VectorDrawRun | undefined> = Array(scene.rasterLayers.length);
-      for (const run of scene.drawRuns ?? []) {
-        if (run.kind !== "raster") continue;
+      const rasterRunIndices = new Int32Array(scene.rasterLayers.length).fill(-1);
+      scene.drawRuns?.forEach((run, index) => {
+        if (run.kind !== "raster") return;
         rasterRuns.fill(run, run.first, run.first + run.count);
+        rasterRunIndices.fill(index, run.first, run.first + run.count);
         if (run.clipIndex !== undefined) this.vectorClipIndices.fill(run.clipIndex, run.first, run.first + run.count);
-      }
+      });
       this.materialBackend = options.materialBackend ?? "webgl";
       this.colorCompositing = options.colorCompositing ?? "linear";
       this.group = new THREE.Group();
@@ -228,6 +288,8 @@ export class ThreeMaterialRasterLayer {
 
       const rasterSources = getSceneRasterLayers(scene);
       this.rasterResolutionSources = rasterSources;
+      // Skipped empty sources would shift every later image's canonical index.
+      if (rasterSources.length === scene.rasterLayers.length) this.rasterRunIndices = rasterRunIndices;
       // The automatic scene budget applies even before a host reports its texture limit.
       const previous = options.previousLayer;
       this.maxTextureSize = options.maxTextureSize ?? previous?.maxTextureSize ?? Number.POSITIVE_INFINITY;
@@ -315,6 +377,14 @@ export class ThreeMaterialRasterLayer {
     this.memoryAllowance = bytes; this.rasterResolutionPlanner.invalidate(); this.needsResolutionUpdate = true;
   }
 
+  /**
+   * Continue resolution changes from the last frame's view without presenting
+   * one, so a layer outside the view still fits a changed memory allowance.
+   */
+  refreshResolution(): void {
+    if (this.rasterResolutionView) this.updateRasterResolution();
+  }
+
   private availableRasterBytes(): number {
     const eligible = this.rasterResolutionSources?.some(source => source.compressionEligible) ??
       this.rasterEntries.some(entry => entry.image!.source.compressionEligible);
@@ -393,6 +463,7 @@ export class ThreeMaterialRasterLayer {
   setOptionalContentVisibility(snapshot: OptionalContentSnapshot): void {
     this.snapshot = snapshot;
     this.visibility.setVisibility(snapshot);
+    this.invalidateTextureBatches();
     for (const entry of this.rasterEntries) entry.mesh.visible = !entry.batched && entry.resident && this.isEntryVisible(entry);
     for (const entry of this.stripEntries) entry.mesh.visible = entry.resident && this.isEntryVisible(entry);
   }
@@ -555,6 +626,7 @@ export class ThreeMaterialRasterLayer {
     if (resident === this.rasterTextureResidencyEnabled) {
       return;
     }
+    this.invalidateTextureBatches();
     this.rasterTextureResidencyEnabled = resident;
     if (!resident) this.resourceCache.clear();
     if (resident) {
@@ -639,6 +711,7 @@ export class ThreeMaterialRasterLayer {
         return this.pageTransforms!.visibility[page] ? this.pageTransforms!.projectionElements[page] : null;
       } } : {}) };
     this.updateRasterResolution();
+    this.syncTextureBatches();
     this.pagePlaceholderTimeUniform.value = pagePlaceholderTime();
     for (const entry of this.activeEntries) {
       if (entry.webGpuState) {
@@ -648,6 +721,9 @@ export class ThreeMaterialRasterLayer {
         }
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.zoomUniform.value = this.zoomUniform.value;
+    }
   }
 
   private updateRasterResolution(): void {
@@ -656,9 +732,13 @@ export class ThreeMaterialRasterLayer {
     const format = this.compression.format;
     const plan = this.rasterResolutionPlanner.plan(sources, this.maxTextureSize, this.rasterResolutionView,
       this.availableRasterBytes(), format);
-    const resources = () => this.rasterEntries.map(entry => ({ rasterPlan: entry.image!.plan,
-      estimatedBytes: this.rasterImageBytes(entry), compressionFormat: threeRasterTextureInfo(entry.texture).compressionFormat }));
-    const index = this.rasterResolutionPlanner.nextChange(sources, resources(), plan);
+    if (this.rasterResolutionResources.length !== this.rasterEntries.length) {
+      const bytes = (entry: ResidentRasterLayerEntry) => this.rasterImageBytes(entry);
+      this.rasterResolutionResources = this.rasterEntries.map(entry => ({ get rasterPlan() { return entry.image!.plan; },
+        get estimatedBytes() { return bytes(entry); },
+        get compressionFormat() { return threeRasterTextureInfo(entry.texture).compressionFormat; } }));
+    }
+    const index = this.rasterResolutionPlanner.nextChange(sources, this.rasterResolutionResources, plan);
     this.needsResolutionUpdate = false;
     if (index < 0) return;
     reportRasterMemoryBudget(plan, this);
@@ -695,6 +775,9 @@ export class ThreeMaterialRasterLayer {
         entry.webGpuState.useLocalToClipUniform.value = 0;
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.useLocalToClipUniform.value = 0;
+    }
   }
 
   setLocalToClipTransform(localToClip: THREE.Matrix4): void {
@@ -705,10 +788,16 @@ export class ThreeMaterialRasterLayer {
         entry.webGpuState.useLocalToClipUniform.value = 1;
       }
     }
+    for (const batch of this.textureBatches) {
+      if (batch.material.webGpuState) batch.material.webGpuState.useLocalToClipUniform.value = 1;
+    }
   }
 
   dispose(): void {
     this.disposed = true;
+    this.destroyTextureBatches();
+    for (const materials of this.textureBatchMaterials.values()) for (const entry of materials) entry.material.dispose();
+    this.textureBatchMaterials.clear();
     this.resourceCache.clear();
     this.compression.dispose();
     this.releaseVectorClipTexture();
@@ -755,6 +844,12 @@ export class ThreeMaterialRasterLayer {
   ): void {
     source = classifyRasterSource(source);
     const image = entry.image!;
+    // A batch samples the image's previous texture, which is parked or disposed
+    // below. New pixels at the same place (a refinement) retarget its sampler;
+    // anything else restores the canonical images to batch again next frame.
+    const batch = entry.textureBatched && sameRasterPlacement(image.source, source)
+      ? this.textureBatchByItem.get(image.rasterIndex) : undefined;
+    if (!batch) this.invalidateTextureBatches();
     preparedGeometry ??= image.source.repeat !== source.repeat ? this.prepareRasterGeometry(entry, source, plan, textures) : undefined;
     const previousTextures = image.textures;
     this.removeRasterTiles(entry, false);
@@ -816,6 +911,7 @@ export class ThreeMaterialRasterLayer {
       uniforms.uRasterOpacity.value = source.opacity ?? 1;
     }
     this.addRasterTiles(entry, textures);
+    if (batch && !this.retargetTextureBatch(batch, image.rasterIndex, previous)) this.invalidateTextureBatches();
     this.trimResourceCache();
   }
 
@@ -984,6 +1080,8 @@ export class ThreeMaterialRasterLayer {
   }
 
   private destroyStripBatches(): void {
+    // Restored strip images may join texture batches.
+    if (this.stripEntries.length) this.invalidateTextureBatches();
     for (const entry of this.stripEntries) {
       entry.mesh.removeFromParent();
       entry.mesh.geometry.dispose();
@@ -1006,6 +1104,243 @@ export class ThreeMaterialRasterLayer {
       }
     }
     this.activeEntries = this.entries.filter(entry => !entry.batched);
+  }
+
+  /** Restore every batched image now; the next frame batches the current state again. */
+  private invalidateTextureBatches(): void {
+    this.textureBatchesDirty = true;
+    if (this.textureBatches.length) this.destroyTextureBatches();
+  }
+
+  private destroyTextureBatches(): void {
+    for (const batch of this.textureBatches) {
+      batch.mesh.removeFromParent();
+      batch.mesh.geometry.dispose();
+      batch.material.setTextures(null);
+      for (const item of batch.items) {
+        const entry = this.rasterEntries[item];
+        if (!entry?.textureBatched) continue;
+        entry.textureBatched = false;
+        if (entry.mesh.parent !== this.group) this.group.add(entry.mesh);
+        // The plan may have changed while the image was detached from paint ordering.
+        entry.mesh.renderOrder = this.rasterRenderOrder(item) ?? entry.mesh.renderOrder;
+        entry.mesh.visible = !entry.batched && entry.resident && this.isEntryVisible(entry);
+      }
+    }
+    this.textureBatches.length = 0;
+    this.textureBatchByItem.clear();
+    this.textureBatchMaterialsUsed.clear();
+  }
+
+  /**
+   * Point a batch at an image's new pixels without rebuilding any batch, so
+   * progressive refinement keeps the compositor's meshes and selections.
+   * False when the image no longer qualifies, or shares its slot.
+   */
+  private retargetTextureBatch(batch: RasterTextureBatchEntry, item: number, previous: THREE.Texture): boolean {
+    if (this.textureBatchState(item) !== "batch") return false;
+    const slot = batch.slots[batch.items.indexOf(item)];
+    if (batch.textures[slot] !== previous ||
+        batch.slots.some((other, index) => other === slot && batch.items[index] !== item)) return false;
+    batch.textures[slot] = this.rasterEntries[item].texture;
+    batch.material.setTextures(batch.textures);
+    return true;
+  }
+
+  /** The order `applyThreePdfOverlayPaintOrder` gives an image in the current plan. */
+  private rasterRenderOrder(item: number): number | undefined {
+    const runs = this.drawRuns, index = this.rasterRunIndices?.[item] ?? -1;
+    if (!runs || index < 0) return undefined;
+    const run = runs[index], positions = this.drawPlan?.positions;
+    const position = positions?.length === runs.length ? positions[index] : index;
+    return vectorDrawRunRenderOrder(position + (item - run.first) / run.count, runs.length);
+  }
+
+  /**
+   * Merge images that draw consecutively in the shared plan into multi-texture
+   * draws, as native WebGL does. Batches stay within one compositor span, so
+   * paint order and effect boundaries are unchanged; images it cannot sample
+   * this way (monochrome, compressed, tiled, repeated or blended) draw on
+   * their own between batches. Both backends batch the same images.
+   */
+  private syncTextureBatches(): void {
+    const plan = this.drawPlan, runs = this.drawRuns;
+    if (!plan || !runs || !this.rasterRunIndices || !this.rasterEntries.length) return;
+    const context = this.hostRenderer && rasterBatchContext(this.hostRenderer, this.materialBackend === "webgpu");
+    if (context !== this.textureBatchContext) {
+      this.textureBatchContext = context;
+      this.textureBatchesDirty = true;
+      this.textureBatchingUnavailable = false;
+    }
+    if (this.textureBatchingUnavailable) return;
+    if (!this.textureBatchesDirty && plan.version === this.textureBatchPlanVersion) return;
+    this.destroyTextureBatches();
+    this.textureBatchesDirty = false;
+    this.textureBatchPlanVersion = plan.version;
+    const segments = plan.segments;
+    // Graphs that visit paints out of order keep their canonical submissions.
+    if (!this.rasterTextureResidencyEnabled || (segments && !plan.spanOrdered)) return;
+    const profile = getThreeRenderPerformance();
+    profile?.beginSection("three.rasterTextureBatchRebuild");
+    const limit = this.textureBatchLimit();
+    const pending: number[] = [];
+    const flush = (): void => {
+      if (pending.length > 1) {
+        for (const batch of splitThreeRasterTextureBatches(pending, item => this.rasterEntries[item].texture, limit)) {
+          if (batch.items.length > 1) this.addTextureBatch(batch, plan);
+        }
+      }
+      pending.length = 0;
+    };
+    try {
+      let previous = -1;
+      for (const index of plan.order) {
+        const run = runs[index];
+        if (run.kind !== "raster" || run.blendMode) { flush(); previous = -1; continue; }
+        if (previous >= 0 && segments && segments[previous] !== segments[index]) flush();
+        previous = index;
+        for (let item = run.first; item < run.first + run.count; item++) {
+          const state = this.textureBatchState(item);
+          if (state === "batch") pending.push(item);
+          else if (state === "single") flush();
+        }
+      }
+      flush();
+      profile?.add("three.rasterTextureBatchesCreated", this.textureBatches.length);
+    } catch (error) {
+      this.destroyTextureBatches();
+      this.textureBatchingUnavailable = true;
+      console.warn("Raster texture batching unavailable; drawing original image layers.", error);
+    } finally {
+      profile?.endSection("three.rasterTextureBatchRebuild");
+    }
+  }
+
+  /** Whether an image joins a batch, draws on its own, or draws nothing at all. */
+  private textureBatchState(item: number): "batch" | "single" | "hidden" {
+    const entry = this.rasterEntries[item];
+    const image = entry?.image;
+    if (!image || entry.batched || !entry.resident) return "single";
+    // The compositor decides visibility for its own spans; only a plain
+    // render can join the images either side of a hidden one.
+    if (!this.isEntryVisible(entry)) return this.visibility.requiresCompositing ? "single" : "hidden";
+    const tile = image.plan.tiles[0];
+    if (image.multiply || entry.run?.blendMode || image.source.repeat || image.plan.tiles.length !== 1 ||
+        image.tiles.length || entry.mesh.children.length || !isUnitRect(tile.quad) || !isUnitRect(tile.uv)) return "single";
+    const info = threeRasterTextureInfo(entry.texture);
+    return info.mode === 0 && !info.compressionFormat && info.uvScale[0] === 1 && info.uvScale[1] === 1 ? "batch" : "single";
+  }
+
+  private textureBatchLimit(): number {
+    return threeRasterTextureBatchLimit(!!this.pageTransforms, this.materialBackend === "webgpu");
+  }
+
+  private addTextureBatch(batch: ThreeRasterTextureBatch<number>, plan: ThreeVectorDrawPlan): void {
+    const webGpu = this.materialBackend === "webgpu";
+    const slots = threeRasterTextureBatchSlots(batch.textures.length, this.textureBatchLimit());
+    const context = this.textureBatchContext;
+    if (this.hostRenderer && context) {
+      const result = checkRasterBatch(this.hostRenderer, context, slots, !!this.pageTransforms, webGpu,
+        this.colorCompositing, () => this.disposed ? undefined : (webGpu ? this.createWebGpuTextureBatchMaterial(slots)
+          : this.createWebGlTextureBatchMaterial(slots)).material);
+      if (result === "failed") {
+        const smaller = slots > 8 ? 8 : slots > 4 ? 4 : slots > 2 ? 2 : 0;
+        if (smaller) {
+          for (const part of splitThreeRasterTextureBatches(batch.items, item => this.rasterEntries[item].texture, smaller)) {
+            if (part.items.length > 1) this.addTextureBatch(part, plan);
+          }
+        }
+        return;
+      }
+      if (result !== "ready") {
+        if (!this.pendingBatchChecks.has(result)) {
+          this.pendingBatchChecks.add(result);
+          void result.then(() => {
+            this.pendingBatchChecks.delete(result);
+            if (this.disposed || context !== this.textureBatchContext) return;
+            this.textureBatchesDirty = true;
+            this.onChange?.();
+          });
+        }
+        return;
+      }
+    }
+    const geometry = createThreeRasterTextureBatchGeometry(batch.items.map((item, index) => {
+      const source = this.rasterEntries[item].image!.source;
+      return { rasterIndex: item, matrix: normalizeRasterMatrix(source.matrix), opacity: source.opacity ?? 1,
+        clipIndex: this.vectorClipIndices[item] ?? -1, slot: batch.slots[index],
+        pageIndex: this.pageTransforms?.page("raster", item).page };
+    }), !!this.pageTransforms, webGpu);
+    let pool = this.textureBatchMaterials.get(slots);
+    if (!pool) this.textureBatchMaterials.set(slots, pool = []);
+    const used = this.textureBatchMaterialsUsed.get(slots) ?? 0;
+    let material = pool[used];
+    if (!material) {
+      try {
+        material = webGpu ? this.createWebGpuTextureBatchMaterial(slots) : this.createWebGlTextureBatchMaterial(slots);
+      } catch (error) {
+        geometry.dispose();
+        throw error;
+      }
+      pool.push(material);
+    }
+    this.textureBatchMaterialsUsed.set(slots, used + 1);
+    material.setTextures(batch.textures);
+    if (material.webGpuState) {
+      material.webGpuState.zoomUniform.value = this.zoomUniform.value;
+      material.webGpuState.useLocalToClipUniform.value = this.useLocalToClipUniform.value;
+    }
+    const mesh = new THREE.Mesh(geometry, material.material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = this.rasterRenderOrder(batch.items[0]) ?? this.rasterEntries[batch.items[0]].mesh.renderOrder;
+    // Paint ordering treats the batch as its first image; the compositor
+    // addresses each image through the ranges and its instance stream.
+    mesh.userData.heprDrawRun = { kind: "raster", first: batch.items[0], count: 1 };
+    mesh.userData.heprDrawRanges = batch.items.map(first => ({ first, count: 1 }));
+    mesh.userData.heprDrawRunIndices = [...new Set(batch.items.map(item => this.rasterRunIndices![item]))];
+    mesh.userData.heprInstanceAttribute = THREE_RASTER_TEXTURE_BATCH_INDEX_ATTRIBUTE;
+    mesh.userData.heprScheduled = plan.version > 0;
+    mesh.userData.heprRasterTextureBatch = true;
+    this.group.add(mesh);
+    for (const item of batch.items) {
+      const image = this.rasterEntries[item];
+      image.textureBatched = true;
+      image.mesh.removeFromParent();
+    }
+    const entry: RasterTextureBatchEntry = { mesh, material, items: batch.items, textures: [...batch.textures], slots: batch.slots };
+    this.textureBatches.push(entry);
+    for (const item of batch.items) this.textureBatchByItem.set(item, entry);
+  }
+
+  private createWebGlTextureBatchMaterial(slots: number): RasterTextureBatchMaterial {
+    const material = createThreeRasterTextureBatchMaterial(slots, {
+      viewport: this.viewportUniform, cameraCenter: this.cameraCenterUniform, zoom: this.zoomUniform,
+      useLocalToClip: this.useLocalToClipUniform, localToClip: this.localToClipUniform });
+    try {
+      bindRawPageTransform(material, this.pageTransforms ? { table: this.pageTransforms } : undefined);
+      initializeThreeVectorClip(material, this.vectorClipTexture);
+    } catch (error) {
+      material.dispose();
+      throw error;
+    }
+    return { material, setTextures: textures => setThreeRasterTextureBatchTextures(material, textures) };
+  }
+
+  /** Each instance reads its clip root from the batch's clip stream, as the WebGL program does. */
+  private createWebGpuTextureBatchMaterial(slots: number): RasterTextureBatchMaterial {
+    const state = requireThreeWebGpuBackend(this.webGpu).createThreeWebGpuRasterTextureBatchMaterial({
+      textureSlots: slots, colorCompositing: this.colorCompositing,
+      pageBinding: this.pageTransforms ? { table: this.pageTransforms } : undefined,
+      viewport: this.viewportUniform, cameraCenter: this.cameraCenterUniform, localToClip: this.localToClipUniform });
+    try {
+      initializeThreeVectorClip(state.material, this.vectorClipTexture);
+      const material = createThreeInstanceVectorClipMaterial(state.material);
+      state.material.dispose();
+      return { material, setTextures: state.setTextures, webGpuState: state };
+    } catch (error) {
+      state.material.dispose();
+      throw error;
+    }
   }
 
   /** Stage geometry/material changes before an update can change the active image. */
@@ -1351,6 +1686,16 @@ function normalizeRasterMatrix(matrix: Float32Array): [number, number, number, n
     readFinite(matrix[4], 0),
     readFinite(matrix[5], 0)
   ];
+}
+
+/** Whether an image draws its new pixels exactly where its previous ones were. */
+function sameRasterPlacement(previous: RasterLayerSource, next: RasterLayerSource): boolean {
+  return !previous.repeat && !next.repeat && (previous.opacity ?? 1) === (next.opacity ?? 1) &&
+    previous.matrix.length === next.matrix.length && previous.matrix.every((value, index) => value === next.matrix[index]);
+}
+
+function isUnitRect(rect: readonly number[]): boolean {
+  return rect[0] === 0 && rect[1] === 0 && rect[2] === 1 && rect[3] === 1;
 }
 
 function readFinite(value: number | undefined, fallback: number): number {

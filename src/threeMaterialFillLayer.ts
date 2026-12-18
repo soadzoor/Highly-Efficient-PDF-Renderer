@@ -16,6 +16,7 @@ import type { EditorPreviewSceneUpdate, EditorPreviewTexel } from "./editorPrevi
 import { acquireThreeVectorClipTexture, initializeThreeVectorClip } from "./threeVectorClips";
 import { enableThreeRawPaintFold, threePaintFoldFragmentGlsl } from "./threePaintFold";
 import { ThreeVectorDrawRuns } from "./threeVectorDrawRuns";
+import { bindThreePackedData, ThreePackedDataTextures } from "./threePackedDataTextures";
 import { getThreeRenderPerformance } from "./threeRenderPerformance";
 import { planarViewportFootprintInto, type PlanarViewportFootprint } from "./planarProjection";
 import { GUARDED_RUN_COUNT, VISIBILITY_GUARD_PIXELS } from "./visibilityGuard";
@@ -40,6 +41,8 @@ interface FillLayerOptions {
   webGpu?: ThreeWebGpuBackend;
   colorCompositing?: ThreeColorCompositing;
   vectorOverride: [number, number, number, number];
+  /** WebGL: read every store from one packed texture (see `threePackedDataTextures.ts`). Defaults to true. */
+  packDataTextures?: boolean;
 }
 
 interface ViewportPixels {
@@ -70,6 +73,8 @@ export class ThreeMaterialFillLayer {
   private readonly fillPathMetaTextureC: THREE.DataTexture;
   private readonly fillSegmentTextureA: THREE.DataTexture;
   private readonly fillSegmentTextureB: THREE.DataTexture;
+  /** The WebGL material's packed stores; null for WebGPU or when packing is off. */
+  private readonly packedData: ThreePackedDataTextures | null = null;
 
   private readonly viewportUniform: THREE.Vector2;
   private readonly cameraCenterUniform: THREE.Vector2;
@@ -213,27 +218,33 @@ export class ThreeMaterialFillLayer {
       material = state.material;
       requireThreeWebGpuBackend(options.webGpu).enableThreeNodePaintFold(state.material);
     } else {
+      const stores = {
+        uFillPathMetaTexA: this.fillPathMetaTextureA,
+        uFillPathMetaTexB: this.fillPathMetaTextureB,
+        uFillPathMetaTexC: this.fillPathMetaTextureC,
+        uFillSegmentTexA: this.fillSegmentTextureA,
+        uFillSegmentTexB: this.fillSegmentTextureB
+      };
+      const packed = this.packedData = options.packDataTextures === false ? null
+        : new ThreePackedDataTextures("Fill", Object.entries(stores).map(([name, texture]) => ({ name, texture })));
+      const shader = (source: string) => packed ? packed.rewrite(source) : source;
       material = new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3,
-        vertexShader: normalizeThreeRawShaderSource(CORE_FILL_VERTEX_SHADER_SOURCE),
-        fragmentShader: normalizeThreeRawShaderSource(threePaintFoldFragmentGlsl(CORE_FILL_FRAGMENT_SHADER_SOURCE), true),
+        vertexShader: shader(normalizeThreeRawShaderSource(CORE_FILL_VERTEX_SHADER_SOURCE)),
+        fragmentShader: shader(normalizeThreeRawShaderSource(threePaintFoldFragmentGlsl(CORE_FILL_FRAGMENT_SHADER_SOURCE), true)),
         transparent: false,
         depthTest: false,
         depthWrite: false,
         side: THREE.DoubleSide,
         toneMapped: false,
         uniforms: {
-          uFillPathMetaTexA: { value: this.fillPathMetaTextureA },
-          uFillPathMetaTexB: { value: this.fillPathMetaTextureB },
-          uFillPathMetaTexC: { value: this.fillPathMetaTextureC },
+          ...(packed ? packed.uniforms : Object.fromEntries(Object.entries(stores).map(([name, value]) => [name, { value }]))),
           uFillBandBase: { value: store.bandBase },
           uFillBandEntries: { value: store.bandEntries },
           // Stored plus one: zero means the store has no cell index.
           uFillCellHeaders: { value: store.cellBase + 1 },
           // Three projects fills and does not upload the native bounds store.
           uFillClipBoundsEnabled: { value: 0 },
-          uFillSegmentTexA: { value: this.fillSegmentTextureA },
-          uFillSegmentTexB: { value: this.fillSegmentTextureB },
           uFillPathMetaTexSize: {
             value: new Int32Array([pathTextureSize.width, pathTextureSize.height])
           },
@@ -252,6 +263,7 @@ export class ThreeMaterialFillLayer {
       });
       // A group chain holding one fill draws it straight onto the surface.
       enableThreeRawPaintFold(material as THREE.RawShaderMaterial);
+      if (packed) bindThreePackedData(material, [packed]);
     }
     configureStraightAlphaBlending(material);
 
@@ -276,7 +288,7 @@ export class ThreeMaterialFillLayer {
   getMixedVectorResources() {
     return { options: this.mixedOptions, pageBinding: this.mixedPageBinding,
       clipTexture: this.vectorClipTexture, zoomUniform: this.zoomUniform,
-      useLocalToClipUniform: this.useLocalToClipUniform };
+      useLocalToClipUniform: this.useLocalToClipUniform, packedData: this.packedData };
   }
 
   setOptionalContentVisibility(snapshot: OptionalContentSnapshot): void {
@@ -445,6 +457,7 @@ export class ThreeMaterialFillLayer {
     this.fillPathMetaTextureC.dispose();
     this.fillSegmentTextureA.dispose();
     this.fillSegmentTextureB.dispose();
+    this.packedData?.dispose();
   }
 
   private updateVisibleFillPaths(

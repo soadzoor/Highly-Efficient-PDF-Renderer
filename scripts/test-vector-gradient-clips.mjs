@@ -288,6 +288,8 @@ function gradientScene() {
   const floats = values => new Float32Array(values);
   return {
     fillPathCount: 0, fillSegmentCount: 0, segmentCount: 0, textInstanceCount: 0, rasterLayers: [],
+    fillPathMetaA: floats([]), fillPathMetaB: floats([]), fillPathMetaC: floats([]),
+    fillSegmentsA: floats([]), fillSegmentsB: floats([]),
     pageRects: floats([0, 0, 100, 100]), endpoints: floats([]), primitiveMeta: floats([]),
     primitiveBounds: floats([]), styles: floats([]),
     clipPaths: [

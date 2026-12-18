@@ -219,6 +219,12 @@ try {
   const { ThreeMaterialFillLayer } = await import("../src/threeMaterialFillLayer.ts");
   const { ThreeMaterialGradientLayer } = await import("../src/threeMaterialGradientLayer.ts");
   const { vectorIndexedPathStore } = await import("../src/vectorCellIndex.ts");
+  const { getThreePackedData } = await import("../src/threePackedDataTextures.ts");
+  // A WebGL fill packs its stores into one texture; gradients keep their own.
+  const storeOf = (material, name) => material.uniforms[name]?.value ??
+    getThreePackedData(material).map(pack => pack.store(name)).find(Boolean);
+  const packedReads = (material, names) => getThreePackedData(material).flatMap(pack =>
+    names.map(name => pack.placement(name)).filter(Boolean).map(({ slot }) => `(${pack.offsetName(slot)},`));
   let cellIndexedLayers = 0;
   for (const [segments, expectedBase] of [[dashedCircle(4), -1], [circle, circle.length]]) {
     const solid = sceneWith([segments]);
@@ -239,6 +245,10 @@ try {
     for (const mesh of [fill.mesh, gradient.group.children[0]]) {
       assert.doesNotMatch(mesh.material.vertexShader, /vFill(?:Bands|Cells)|uFillBandBase|uFillCellHeaders|uFillSegmentTex[AB]/,
         "solid and gradient GL vertices leave segment/index textures to their fragments");
+      for (const read of packedReads(mesh.material, ["uFillSegmentTexA", "uFillSegmentTexB"])) {
+        assert(!mesh.material.vertexShader.includes(read), `GL vertices leave packed segment reads (${read}) to their fragments`);
+        assert(mesh.material.fragmentShader.includes(read), `GL fragments read segments through ${read}`);
+      }
       assert.match(mesh.material.vertexShader, /flat out int vFillPathIndex;/,
         "solid and gradient GL vertices preserve a flat integer path address");
       assert.match(mesh.material.fragmentShader, /uniform int uFillBandBase;/);
@@ -249,17 +259,18 @@ try {
       assert.equal(uniforms.uFillBandBase.value, expectedBase,
         "solid and gradient GL materials initialize the band binding, even without an index");
       assert.equal(uniforms.uFillBandEntries.value, expectedBase < 0 ? 0 : combined.entryBase);
-      const geometryData = uniforms.uFillSegmentTexA.value.image.data;
+      const geometryData = storeOf(mesh.material, "uFillSegmentTexA").image.data;
       assert.deepEqual(geometryData.subarray(0, solid.fillSegmentCount * 4), solid.fillSegmentsA);
       if (expectedBase >= 0) assert.deepEqual(geometryData.subarray(expectedBase * 4, combined.data.length), packed.data);
       // The cell index follows the bands in the same store, as in native WebGL.
       const indexed = vectorIndexedPathStore(vectorSceneFillStore(solid), buildVectorFillBandIndex(vectorSceneFillStore(solid)));
       assert.equal(uniforms.uFillCellHeaders.value, indexed.cellBase + 1, "GL materials address the cell headers plus one");
       assert.deepEqual(geometryData.subarray(0, indexed.dataA.length), indexed.dataA);
-      assert.deepEqual(uniforms.uFillSegmentTexB.value.image.data.subarray(0, indexed.dataB.length), indexed.dataB,
+      assert.deepEqual(storeOf(mesh.material, "uFillSegmentTexB").image.data.subarray(0, indexed.dataB.length), indexed.dataB,
         "the second segment texture carries the pieces' control points");
       if (indexed.cellBase >= 0) cellIndexedLayers++;
     }
+    assert.equal(packedReads(fill.mesh.material, ["uFillSegmentTexA"]).length, 1, "Three WebGL fills read packed stores");
     fill.dispose(); gradient.dispose();
   }
   assert.equal(cellIndexedLayers, 2, "the long circle is cell-indexed in both Three GL layers");

@@ -6,7 +6,7 @@ import { createDefaultOptionalContentSnapshot } from "./optionalContent";
 import type { ThumbnailPixels } from "./thumbnailTypes";
 import {
   READER_ACTUAL_SIZE_ZOOM, READER_MARGIN, readerCaptureAnchor, readerContentMetrics,
-  readerFitZoom, readerPageAtPoint, readerRestoreAnchor, readerScrollFromView,
+  readerFitZoom, readerInitialFit, readerPageAtPoint, readerRestoreAnchor, readerScrollFromView,
   readerViewFromScroll, readerZoomAt, type ReaderCameraView, type ReaderMetrics, type ReaderView
 } from "./readerGeometry";
 
@@ -69,7 +69,7 @@ export function createReaderViewport(options: ReaderViewportOptions) {
   let attachedCanvas: HTMLCanvasElement | null = null;
   let canvasLifetime: AbortController | null = null;
   let identity: unknown, rects: Float32Array = new Float32Array(0), active = false, disposed = false;
-  let zoom = READER_ACTUAL_SIZE_ZOOM, fit: "width" | "page" | null = "width", currentPage = 0;
+  let zoom = READER_ACTUAL_SIZE_ZOOM, fit: ReaderViewportSnapshot["fit"] = readerInitialFit(rects), currentPage = 0;
   let sidebarOpen = window.innerWidth >= 800, initialView = true;
   let savedView: ReaderCameraView | null = null;
   let navigationTarget: { page: number; top: number } | null = null;
@@ -307,7 +307,7 @@ export function createReaderViewport(options: ReaderViewportOptions) {
     identity = next.identity; rects = next.pageRects;
     navigationTarget = null;
     if (!same) {
-      currentPage = 0; zoom = READER_ACTUAL_SIZE_ZOOM; fit = "width";
+      currentPage = 0; zoom = READER_ACTUAL_SIZE_ZOOM; fit = readerInitialFit(rects);
       initialView = true; savedView = null; sidebarOpen = window.innerWidth >= 800;
       positionScroll(0, 0); sidebar.scrollTop = 0;
     }

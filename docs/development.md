@@ -209,10 +209,10 @@ The [parser benchmark guide](parser-benchmark.md) describes production parser
 measurements and their scope. Run corpus benchmarks manually; the default tests
 do not establish full-corpus visual fidelity or browser performance.
 
-All four backends batch page backgrounds before page content. Native WebGL
-instances the visible page rectangles; native WebGPU instances the document's
-rectangles and lets the GPU clip offscreen pages. WebGPU splits unusually large
-page sets only when needed to respect device buffer limits. Both Three backends
+All four backends batch page backgrounds before page content. Both native
+backends instance only the page rectangles near the view and upload them again
+only when that set of pages changes. WebGPU splits unusually large page sets
+only when needed to respect device buffer limits. Both Three backends
 use one indexed quad with `InstancedBufferGeometry`: each page has one packed
 `(x, y, width, height)` instance (16 bytes), in `scene.pageRects` order. Camera,
 document/ancestor transforms and background-color changes reuse the geometry in
@@ -222,8 +222,8 @@ Native captures report `pageBackgroundBatches` and `pageBackgroundInstances`
 separately from content batches. The viewer's draw-call total includes both,
 plus any compositing and overlay draws. The `webgl-page-background-batching`,
 `webgpu-draw-calls` and `three-page-background-batching` tests cover 396 pages,
-upload reuse, color and cleanup. WebGL also tests visibility changes; WebGPU
-checks bounded allocations; Three verifies both materials, document/ancestor
+upload reuse, visibility changes, color and cleanup. WebGPU also checks
+bounded allocations; Three verifies both materials, document/ancestor
 translation, tilt, nonuniform scale and reflection, and generates WGSL without
 a GPU. Browser draw counts and visual checks remain manual. In each Three
 backend, check the CS-MAP overview, zoom into individual pages, then translate,
@@ -278,10 +278,45 @@ differ. Spatially independent
 pages also share draws: their paint streams are interleaved by type while keeping
 the order of overlapping paints. Actual content bounds determine those
 groups, including all stroke LOD levels, vector clips, and screen-space AA;
-page rectangles alone do not establish independence. A bounded look-ahead pass
+page rectangles alone do not establish independence. Nearest-page assignment
+and page-overlap grouping query a page bounding-volume tree, and interleaving
+visits only the page groups a compositor span touches, so books with thousands
+of pages schedule without a page-count limit. A bounded look-ahead pass
 also combines paints within a page when they can move across every intervening
 paint without overlap. Unknown bounds remain ordering barriers. The search has
 both a short window and a comparison budget to bound CPU work during rebuilds.
+
+A composite - a transparency group or a paint with its own blend mode - ends
+the compositor's span, and the scheduler only reorders paints within a span.
+So that a few composites scattered through a book do not split every page's
+paints into separate spans, `normalizeScenePaintGraph` moves root paints of a
+document of at least 1024 paints ahead of root composites they cannot reach.
+Each plain root paint joins the earliest span after every composite and every
+plain paint of its page group that came before it. Page groups are the
+scheduler's, padded by the margin it holds below 256-pixel pages
+(`paintOrderMarginLimit`), so the result is exact at that size and above, and
+below it only commutes paints the scheduler already lets commute. An unknown
+extent keeps everything after it in place; adjacent stroke runs with
+consecutive strokes move together, because Vector LOD may merge strokes across
+them; scenes eligible for Vector LOD overview levels keep source order, because
+those levels merge strokes across paints. Span ids still rise along the graph,
+and each span still lists its paints in source order, so batch builders and the
+scheduler take paints in span order (`orderRunsBySpan`) rather than source
+order, and `scenePaintGraphSpanOrdered` replaces the old source-order check.
+The graph tests clipped bounds for emptiness after applying the coverage
+margin so an antialiased hairline near a clip can still constrain paint order.
+
+The default `paintOrdering: "auto"` uses the optimization above.
+`paintOrdering: "strict"` gives scheduling and compositing a separate scene
+identity in `paintOrdering.ts` while sharing the source arrays. The scheduler
+keeps its power-of-two scale buckets without the thumbnail margin cap.
+The static graph cannot prove a finite separation at every scale, so strict
+mode skips moving roots across composites. Paints within each span still
+batch when their coverage or colors permit it.
+
+If a custom graph reverses paints within a span, native renderers submit
+individual paints and Three.js uses graph neighbours for batching. The plans
+repeat this check when colour changes alter the span boundaries.
 Arbitrary WebGL local-to-clip projections keep the original global order.
 The draw list is reused until visibility, LOD, or the AA scale bucket changes.
 Stroke paint ranks are computed at scene setup. When selection changes, a
@@ -324,7 +359,15 @@ paint scheduling includes both exact glyph bounds and all coarse replacement
 bounds, so Auto retains safe batching across disjoint or equal-color paints.
 Adding coarse bounds invalidates cached dependencies even at an unchanged zoom;
 subsequent exact/coarse selection changes reuse those conservative dependencies.
-Text with Multiply blending and scenes requiring effect composition stay exact.
+Text with Multiply blending stays exact. Scenes requiring effect composition
+use text LOD too: compositor spans draw the plan's selected IDs. Every renderer
+maps each coarse ID to the first glyph it replaces, so paints the plan does not
+batch keep their coarse text, and a knockout group draws a coarse run with that
+glyph's object. In Three.js, this applies to spans covering only some of a
+batch's paints. Native renderers draw soft-mask contents and single knockout
+objects from a copy of the selection in glyph order, where any canonical glyph
+range is one contiguous slice. The copy is uploaded once per selection change,
+and only in frames that draw such paints.
 Readable text and primitive color overrides also retain exact glyphs. This keeps direct rendering practical for
 large books without changing HEP data. Three batches consume selected exact or
 coarse IDs directly, without scanning the full glyph store. Its shared paint plan
@@ -334,6 +377,88 @@ paint boundaries, clips, layers, selection reuse, exact zoom and resource
 fallback. Three also exercises MapControls panning, perspective tilt, lazy
 Off-to-Auto material replacement and temporary text colors. Browser FPS and
 visual checks remain manual.
+
+Native WebGPU image texture batches (`nativeRasterTextureBatchWebGpuShader.ts`)
+mirror the WebGL batch: `queueRaster` collects consecutive whole images with each
+paint's clip root, and `flushRaster` draws them before any other paint, blend,
+Multiply pass or compositor span. The second eligible image triggers pipeline
+validation. Images keep their individual draws until validation succeeds.
+Each slot grows its CPU and GPU instance buffers to the next power of two as
+needed, uploads only changed instance data and rebinds only when a texture or
+buffer changes. The shape-only pipeline variant drops paint opacity
+through `pdfShapeCoverageWgsl`. Three.js image texture batches
+(`threeRasterTextureBatches.ts`) reuse the native batch shader in WebGL, with
+constants for whole-image quads. In WebGPU,
+`threeWebGpuRasterTextureBatchMaterial.ts` builds a node material from the
+single-image pack, clip and output functions. Each slot keeps its own binding:
+Three would otherwise merge slots that share a texture at build time. The
+material reads each instance's clip root from the `aVectorClipIndex` stream.
+Before substituting a batch for its images, `threeRasterBatchPreparation.ts`
+probes the WebGL program or verifies a representative WebGPU pipeline.
+Checks are shared by slot count, page transforms, color mode and context or
+device lifetime. A failed variant is split into smaller batches in paint
+order. Individual draws remain active while checks run. WebGL checks and
+mixed-vector preparation share the context lifetime and link polling in
+`threeRawProgram.ts`.
+
+Both backends split images as native `queueRaster` does. They follow the shared `ThreeVectorDrawPlan` order,
+stop at compositor segments and are not built when a plan visits segments out of
+order. Batch meshes publish `heprDrawRanges` and an `aRasterIndex` instance
+stream, so the paint compositor can draw any subset of a batch. Scene paint plans
+freeze the span arrays they replay; the Three compositor reuses a sealed span's
+proxies and geometry selections by identity, and a render-order change
+invalidates them. A changed set of batches rebuilds every lookup with new sealed
+lists; a selection whose runs still match adopts the new list, so the comparison
+runs once rather than on every later frame. Whether runs cover a mesh whole depends only on the runs and
+the mesh's fixed `heprDrawRanges`, so a whole selection skips the attribute and
+version checks that copied subsets still need; ranges must therefore be
+replaced with the mesh, never edited in place. Empty batches are skipped before
+selection so that spans sharing one keep their stand-in slots. An adapter whose
+`draw` and `drawFolded` accept a paint the selection dropped, and paint nothing
+for it, sets `drawsDroppedPaints`. `ScenePaintPlan` then keeps a plan while the
+plan holds every selected paint and no more than half of its paints are dropped
+(`selectionServes`). Only the Three compositor sets it: native `submitPaintSpan`
+falls back to per-run draws when a span holds an unscheduled run. The
+`three-scene-paint-plan` test covers reuse, regrowth, the half-dropped limit and
+native adapters. Programs that sample the vector clip store or page tables
+declare those samplers first in their vertex shader (`threeSharedSamplers.ts`).
+Three assigns texture units in each program's active-uniform order, which ANGLE
+reports in declaration order with vertex uniforms first, so the shared textures
+keep their units across program switches. Drivers with another order lose only
+that saving. WebGL fill, stroke and text materials also read their RGBA float
+stores through `ThreePackedDataTextures` (`threePackedDataTextures.ts`). It
+shelf-packs one kind's stores into textures of at most
+max(4096, largest store side) texels per side, and rewrites each
+`texelFetch(store, coord, lod)` into a fetch at `coord` plus the store's offset
+from its own `u<Prefix>DataOffset<slot>` `ivec2` uniform. A store read any
+other way makes the rewrite throw. Offsets are uniforms, not constants, so every
+layer of a kind shares one program. They are separate vectors rather than one
+array because Three skips re-sending an unchanged vector uniform but re-sends
+arrays on every material switch; an array cost as much as the rebinds it saved. `bindThreePackedData` uploads changed stores from
+`material.onBeforeRender`, comparing `texture.version` per renderer: keyed by
+`renderer.properties`, which a restored context replaces. Uploads use
+`updateRanges` for row copies only on consecutive versions. A renderer that
+misses an edit or lacks update ranges receives the whole changed store.
+Material clones do not keep `onBeforeRender`, so
+clip and Multiply clones call `copyThreePackedData`. The mixed vector material
+rewrites its shaders with both the fill and the stroke pack. Text layers share
+the glyph-outline pack through their shared glyph resources. Text instance
+colours and the glyph atlas are not float stores and stay separate. Layers take
+`packDataTextures: false` to keep per-store samplers. Stores carry the
+`Symbol.for("hepr.threePackedDataStore")` marker. `describeThreeLoadMemory`
+counts a marked store's CPU data but estimates GPU bytes only for the packed
+texture, so the data is not counted twice. The
+`three-raster-texture-batches`, `three-shared-samplers`,
+`three-packed-data-textures`, `three-compositor-subsets` and
+`composite-span-batching` tests cover these paths;
+driver shader compilation, pixel comparison and FPS remain manual browser checks.
+
+`RasterResolutionPlanner.plan` returns its previous plan while each image's
+display size, the texture limit, the byte budget and the compression format are
+unchanged. Panning then neither allocates nor builds the cache key. A new source
+list and `invalidate` clear the remembered plan. The Three raster layer passes
+`nextChange` live per-image resource views, which read byte counts only for
+images whose plan changes. The `raster-resolution` test covers reuse.
 
 Text LOD's 0.5/0.75 ink-height thresholds use CSS pixels on high-DPI canvases;
 the GPU still renders at full backing resolution. Native rendering uses the

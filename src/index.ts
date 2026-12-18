@@ -326,6 +326,7 @@ export type {
 } from "./textSearch";
 
 export type { HeprTextSearchMatch } from "./threePdfObject";
+export type { PaintOrdering } from "./paintOrdering";
 export type { HeprPageOverlapMode } from "./threePdfObject";
 export type { PrimitivePickOptions, AnnotationPickOptions } from "./threePdfObject";
 export type { AnnotationHit } from "./sceneAnnotationInteraction";

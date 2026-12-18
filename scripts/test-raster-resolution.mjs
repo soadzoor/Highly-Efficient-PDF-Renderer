@@ -28,6 +28,10 @@ try {
   assert.equal(preview.estimatedBytes, estimateRasterTextureBytes(128, 64, false, null, true));
   const visible = planner.plan(sources, 8192, view);
   assert.equal(visible.plans[0].width, 256);
+  assert.equal(planner.plan(sources, 8192, { ...view, cameraCenterX: 1040 }), visible,
+    "panning at one zoom returns the same plan without rebuilding it");
+  assert.notEqual(planner.plan(sources, 8192, view, 1 << 20), visible, "a changed allowance is planned again");
+  assert.equal(planner.plan(sources, 8192, view), visible, "returning to earlier inputs reuses their cached plan");
   assert.equal(planner.plan(sources, 8192, { ...view, zoom: .095 }).plans[0].width, 256, "small zoom changes within a tier keep its allocation");
   const full = planner.plan(sources, 8192, { ...view, zoom: 1 });
   assert.equal(full.plans[0].width, 2048);

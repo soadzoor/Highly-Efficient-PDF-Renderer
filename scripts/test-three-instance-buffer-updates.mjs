@@ -34,7 +34,7 @@ try {
     textVectorOnly: false,
     vectorOverride: [0, 0, 0, 0]
   });
-  const fillLayer = new fillModule.ThreeMaterialFillLayer(scene, {
+  const fillLayer = new fillModule.ThreeMaterialFillLayer(createTwoSquareFillScene(), {
     materialBackend: "webgl",
     vectorOverride: [0, 0, 0, 0]
   });
@@ -96,9 +96,12 @@ try {
     const viewport = { width: 10, height: 10 };
     const cullingBounds = { minX: 0.45, minY: 0.45, maxX: 0.55, maxY: 0.55 };
 
+    // Fill culling uploads only when the visible list changes: keep the second square, so the first
+    // instance switches from path 0 to path 1.
     const fillVersion = fillAttribute.version;
-    fillLayer.updateFrame(viewState, viewport, cullingBounds);
+    fillLayer.updateFrame(viewState, viewport, { minX: 7.95, minY: 7.95, maxX: 8.05, maxY: 8.05 });
     assertDirtyRange(fillAttribute, fillVersion, 1, "fill culling");
+    assert.equal(fillLayer.mesh.geometry.instanceCount, 1, "fill culling must draw only the visible square");
 
     const strokeVersion = strokeAttribute.version;
     strokeLayer.updateFrame(viewState, viewport, cullingBounds);
@@ -168,6 +171,32 @@ function assertDirtyRange(attribute, previousVersion, expectedCount, context) {
     attribute.updateRanges.some((range) => range.start === 0 && range.count === expectedCount),
     `${context} must retain its partial upload range`
   );
+}
+
+/** Two closed squares, (0, 0)–(4, 4) and (6, 6)–(10, 10), on the one page. */
+function createTwoSquareFillScene() {
+  const squares = [[0, 4], [6, 10]];
+  const metaA = [], metaB = [], segmentsA = [], segmentsB = [];
+  squares.forEach(([min, max], path) => {
+    const corners = [[min, min], [max, min], [max, max], [min, max]];
+    metaA.push(path * 4, 4, min, min);
+    metaB.push(max, max, 0, 0);
+    corners.forEach(([x, y], corner) => {
+      const [nextX, nextY] = corners[(corner + 1) % 4];
+      segmentsA.push(x, y, x, y);
+      segmentsB.push(nextX, nextY, 0, 0);
+    });
+  });
+  return {
+    ...createScene(),
+    fillPathCount: 2,
+    fillSegmentCount: 8,
+    fillPathMetaA: new Float32Array(metaA),
+    fillPathMetaB: new Float32Array(metaB),
+    fillPathMetaC: new Float32Array(8),
+    fillSegmentsA: new Float32Array(segmentsA),
+    fillSegmentsB: new Float32Array(segmentsB)
+  };
 }
 
 function createScene() {

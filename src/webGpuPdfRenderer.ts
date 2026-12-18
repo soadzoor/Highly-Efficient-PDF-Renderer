@@ -1,3 +1,5 @@
+import { paintScene, type PaintOrdering } from "./paintOrdering";
+import { canvasMagnification } from "./readerGeometry";
 import { STROKE_AREA_COVERAGE_WGSL } from "./strokeAreaCoverageShaders";
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
 import { buildRasterRepeatInstances, type RasterRepeat } from "./rasterRepeat";
@@ -35,6 +37,12 @@ import { PAGE_PLACEHOLDER_WGSL, pagePlaceholderTime, pagePlaceholderAnimationEna
   hasVisiblePagePlaceholders } from "./pageLoadingPlaceholder";
 import { buildRasterStripBatches, type RasterStripBatch } from "./rasterStripBatches";
 import { RASTER_STRIP_WGSL } from "./nativeRasterStripWebGpuShader";
+import {
+  createRasterTextureBatchWgsl,
+  RASTER_TEXTURE_BATCH_WGPU_FIRST_TEXTURE_BINDING,
+  RASTER_TEXTURE_BATCH_WGPU_INSTANCE_FLOATS
+} from "./nativeRasterTextureBatchWebGpuShader";
+import { RASTER_BATCH_INSTANCES, RASTER_BATCH_TEXTURES } from "./rasterTextureBatchWebGlShaders";
 import { WebGpuPaintCompositor, beginPdfManagedRenderPass } from "./webGpuPaintCompositor";
 import { buildGradientMeshRenderData } from "./gradientMesh";
 import { GRADIENT_MESH_WGSL, GRADIENT_MESH_VERTEX_LAYOUT } from "./gradientMeshShaders";
@@ -58,7 +66,7 @@ import { RASTER_CLIP_WGSL } from "./rasterClipShaders";
 import { VECTOR_CLIP_WGSL } from "./vectorClipShaders";
 import { MAX_VECTOR_CLIP_TEXELS, packVectorClips, UNBOUNDED_VECTOR_CLIP_BOUNDS, vectorClipChainBounds } from "./vectorClips";
 import { validateVectorDrawRuns } from "./vectorDrawOrder";
-import type { Bounds, RasterLayer, VectorScene } from "./pdfVectorExtractor";
+import type { Bounds, RasterLayer, VectorDrawRun, VectorScene } from "./pdfVectorExtractor";
 import {
   buildOrderedGradientPaintCommands,
   GRADIENT_LUT_WIDTH,
@@ -123,6 +131,19 @@ interface WebGpuRasterTileResource {
   coverageTexture?: any;
   uniformBuffer: any;
   bindGroup: any;
+  /** The uniform buffer's contents, which texture batches copy per instance. */
+  uniforms?: Float32Array;
+  nearest?: boolean;
+}
+
+/** One texture batch of a frame; kept across frames, so unchanged batches reuse their bindings. */
+interface WebGpuRasterTextureBatchSlot {
+  buffer: any;
+  bindGroup: any;
+  camera: any;
+  textures: any[];
+  data: Float32Array;
+  count: number;
 }
 
 interface RasterLayerSource {
@@ -1271,6 +1292,16 @@ export class WebGpuPdfRenderer {
   private rasterRepeatPipeline: any = null;
   private pageBackgroundPipeline: any = null;
   private rasterStripPipeline: any = null;
+  private rasterTextureBatchPipeline: any = null;
+  private rasterTextureBatchLayout: any = null;
+  /** Distinct textures one batch samples, from the device's per-stage limit. */
+  private rasterTextureBatchTextureLimit = RASTER_BATCH_TEXTURES;
+  private rasterTextureBatchUnavailable = false;
+  private rasterTextureBatchPending = false;
+  private rasterTextureBatchSlots: WebGpuRasterTextureBatchSlot[] = [];
+  private rasterTextureBatchCursor = 0;
+  private rasterTextureBatchInstances: Float32Array | null = null;
+  private readonly rasterTextureViews = new WeakMap<object, any>();
 
   private readonly vectorCompositePipeline: any;
 
@@ -1381,6 +1412,12 @@ export class WebGpuPdfRenderer {
   private rasterCompression: WebGpuRasterCompression | null = null;
   private rasterTextureResidency = true;
   private pageBackgroundResources: WebGpuPageBackgroundResource[] = [];
+  /** Every finite page rectangle (8 floats each); the GPU chunks hold the visible ones. */
+  private pageBackgroundInstances = new Float32Array(0);
+  private pageBackgroundChunkPages = 0;
+  private pageBackgroundVisiblePages = new Uint32Array(0);
+  /** Pages in the uploaded chunks, or -1 before the first upload. */
+  private pageBackgroundVisibleCount = -1;
 
   private textGlyphMetaTextureA: any = null;
 
@@ -1489,6 +1526,14 @@ export class WebGpuPdfRenderer {
   private vectorLodStats: VectorStrokeLodStats | null = null;
 
   private frameListener: FrameListener | null = null;
+  private magnificationListener: ((scale: number) => void) | null = null;
+  setMagnificationListener(listener: ((scale: number) => void) | null): void {
+    this.magnificationListener = listener;
+  }
+
+  private notifyMagnification(zoom: number): void {
+    this.magnificationListener?.(canvasMagnification(this.canvas, zoom));
+  }
 
   private frameDrawCalls = 0;
   private interactionViewportProvider: (() => DOMRect | DOMRectReadOnly | null) | null = null;
@@ -1585,6 +1630,10 @@ export class WebGpuPdfRenderer {
   private textLodRuntime: TextLodRuntime | null = null;
 
   private orderedTextLod: OrderedTextLodSelection | null = null;
+  /** Whether this frame's ordered text uses the LOD selection rather than exact glyphs. */
+  private orderedTextLodActive = false;
+  /** The canonical-order selection in textInstanceIdBuffer, by revision. */
+  private canonicalTextLodUpload: { selection: OrderedTextLodSelection; revision: number } | null = null;
 
   private textLodGpuActive = false;
 
@@ -1642,7 +1691,11 @@ export class WebGpuPdfRenderer {
 
   private markToken = 1;
 
-  private constructor(canvas: HTMLCanvasElement, device: any, context: any, presentationFormat: string) {
+  private readonly paintOrdering: PaintOrdering;
+
+  private constructor(canvas: HTMLCanvasElement, device: any, context: any, presentationFormat: string,
+    paintOrdering: PaintOrdering = "auto") {
+    this.paintOrdering = paintOrdering;
     this.canvas = canvas;
     this.gpuDevice = device;
     this.gpuContext = context;
@@ -2056,13 +2109,13 @@ export class WebGpuPdfRenderer {
     this.ensureSegmentIdBuffers(1);
   }
 
-  static async create(canvas: HTMLCanvasElement): Promise<WebGpuPdfRenderer> {
+  static async create(canvas: HTMLCanvasElement, options: { paintOrdering?: PaintOrdering } = {}): Promise<WebGpuPdfRenderer> {
     const { device, presentationFormat } = await this.prepareDevice();
     let context: any = null;
     try {
       context = canvas.getContext("webgpu");
       if (!context) throw new Error("Failed to acquire a WebGPU canvas context.");
-      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat);
+      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat, options.paintOrdering);
       await renderer.initializeRasterCompression();
       return renderer;
     } catch (error) {
@@ -2072,13 +2125,13 @@ export class WebGpuPdfRenderer {
   }
 
   /** Internal Three fallback: prepare the device, compiling native pipelines only on first use. */
-  static async createDeferred(canvas: HTMLCanvasElement): Promise<RendererApi> {
+  static async createDeferred(canvas: HTMLCanvasElement, options: { paintOrdering?: PaintOrdering } = {}): Promise<RendererApi> {
     const { device, presentationFormat } = await this.prepareDevice();
     let context: any = null;
     return deferRendererInitialization(canvas, this.prototype, () => {
       context = canvas.getContext("webgpu");
       if (!context) throw new Error("Failed to acquire a WebGPU canvas context.");
-      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat);
+      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat, options.paintOrdering);
       // The first fallback frame uses bounded RGBA resources while the optional
       // encoder compiles; the ordinary native factory still awaits the encoder.
       void renderer.initializeRasterCompression(true).catch(error => {
@@ -2743,6 +2796,8 @@ export class WebGpuPdfRenderer {
     this.textLodRuntime?.dispose();
     this.textLodRuntime = null;
     this.orderedTextLod = null;
+    this.orderedTextLodActive = false;
+    this.canonicalTextLodUpload = null;
     this.textLodGpuActive = false;
     this.selectedTextInstanceCount = 0;
     this.useTextInstanceIndirection = false;
@@ -2756,7 +2811,10 @@ export class WebGpuPdfRenderer {
     const maxTextureSize = this.maxTextureSize();
 
     const lodStarted = performance.now();
-    const textLodBuildResult = this.scenePaintVisibility.requiresCompositing || getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
+    // Compositor spans draw the plan's selected exact/coarse IDs, and canonical
+    // fallbacks (soft-mask contents, knockout objects) the same selection in
+    // glyph order, so transparency groups never force exact glyphs.
+    const textLodBuildResult = getEditorSceneTranslationHint(scene) ? null : this.textLodMode === "auto"
       ? getOrBuildTextLod(scene)
       : getCachedTextLod(scene);
     this.recordPerformanceTransition("pageSwap.textLod", performance.now() - lodStarted);
@@ -3392,6 +3450,7 @@ export class WebGpuPdfRenderer {
     this.framePendingOnGpu = false;
 
     this.frameListener = null;
+    this.magnificationListener = null;
     this.destroyVectorMinifyResources();
     this.destroyDataResources();
     this.rasterLayerResources = [];
@@ -3415,6 +3474,8 @@ export class WebGpuPdfRenderer {
     this.textLodRuntime?.dispose();
     this.textLodRuntime = null;
     this.orderedTextLod = null;
+    this.orderedTextLodActive = false;
+    this.canonicalTextLodUpload = null;
     this.textLodGpuActive = false;
     this.selectedTextInstanceCount = 0;
     this.useTextInstanceIndirection = false;
@@ -3665,6 +3726,7 @@ export class WebGpuPdfRenderer {
     profile?.setFrameContext({ cameraCenterX: this.cameraCenterX, cameraCenterY: this.cameraCenterY, zoom: this.zoom,
       viewportWidth: this.canvas.width, viewportHeight: this.canvas.height, unitsPerPixel: 1 / Math.max(this.zoom, 1e-6) });
     const isCameraAnimating = this.updateCameraWithDamping(timestamp);
+    this.notifyMagnification(this.zoom);
     this.updatePanReleaseVelocitySample(timestamp);
     this.updateRasterResolution();
     if (
@@ -3985,12 +4047,15 @@ export class WebGpuPdfRenderer {
     if (!this.rasterRenderingEnabled || this.pageBackgroundResources.length === 0) {
       return;
     }
+    this.updateVisiblePageBackgrounds();
+    if (this.pageBackgroundVisibleCount === 0) return;
     pass.setPipeline(this.pageBackgroundPipeline);
     if (this.scene?.pendingPagePreviews?.some(Boolean)) {
       this.gpuDevice.queue.writeBuffer(this.pagePlaceholderUniformBuffer, 0, Float32Array.of(pagePlaceholderTime(), 0, 0, 0));
     }
     this.bindVectorClip(pass);
     for (const batch of this.pageBackgroundResources) {
+      if (batch.count === 0) break;
       pass.setBindGroup(0, batch.bindGroup);
       pass.draw(4, batch.count, 0, 0);
       this.frameDrawCalls += 1;
@@ -3999,6 +4064,42 @@ export class WebGpuPdfRenderer {
         this.performanceProfiler.add("pageBackgroundInstances", batch.count);
       }
     }
+  }
+
+  /**
+   * Like native WebGL, draws only the pages near the frame's view. Camera
+   * motion reuses the uploaded rectangles until the visible page IDs change.
+   * Pages are drawn once per frame, in its single submission, so one upload
+   * serves every pass of the frame.
+   */
+  private updateVisiblePageBackgrounds(): void {
+    const instances = this.pageBackgroundInstances, pageCount = instances.length / 8;
+    const zoom = Math.max(this.zoom, 1e-6);
+    const margin = Math.max((16 + this.minimumStrokeWidthPx * 0.5) / zoom, (this.scene?.maxHalfWidth ?? 0) * 2);
+    const halfWidth = this.canvas.width / (2 * zoom) + margin, halfHeight = this.canvas.height / (2 * zoom) + margin;
+    const minX = this.cameraCenterX - halfWidth, maxX = this.cameraCenterX + halfWidth;
+    const minY = this.cameraCenterY - halfHeight, maxY = this.cameraCenterY + halfHeight;
+    const visible = this.pageBackgroundVisiblePages, previousCount = this.pageBackgroundVisibleCount;
+    let count = 0, changed = false;
+    for (let page = 0; page < pageCount; page++) {
+      const x = instances[page * 8], y = instances[page * 8 + 1];
+      if (x > maxX || y > maxY || x + instances[page * 8 + 2] < minX || y + instances[page * 8 + 3] < minY) continue;
+      if (count >= previousCount || visible[count] !== page) { visible[count] = page; changed = true; }
+      count++;
+    }
+    if (!changed && count === previousCount) return;
+    const chunkPages = this.pageBackgroundChunkPages;
+    const packed = new Float32Array(Math.min(count, chunkPages) * 8);
+    this.pageBackgroundResources.forEach((batch, chunk) => {
+      batch.count = Math.min(Math.max(count - chunk * chunkPages, 0), chunkPages);
+      for (let i = 0; i < batch.count; i++) {
+        const page = visible[chunk * chunkPages + i];
+        packed.set(instances.subarray(page * 8, page * 8 + 8), i * 8);
+      }
+      // writeBuffer copies at call time, so the chunks can share one staging array.
+      if (batch.count > 0) this.gpuDevice.queue.writeBuffer(batch.instanceBuffer, 0, packed.subarray(0, batch.count * 8));
+    });
+    this.pageBackgroundVisibleCount = count;
   }
 
   private drawOrderedGradientPaintIntoPass(pass: any): void {
@@ -4354,7 +4455,54 @@ export class WebGpuPdfRenderer {
     // Grow/rebind before recording any draws: even page backgrounds bind the
     // instance store through the shared clip layout.
     this.drawPageBackgroundContentIntoPass(pass);
+    // Consecutive whole images share multi-texture draws, as in native WebGL.
+    // A batch never crosses another paint, a blend mode or a compositor span.
+    this.rasterTextureBatchCursor = 0;
+    const rasterResources: WebGpuRasterLayerResource[] = [], rasterTextures: any[] = [];
+    const flushRaster = (): void => {
+      if (!rasterResources.length) return;
+      const clip = this.vectorClipIndex;
+      try {
+        if (rasterResources.length > 1) {
+          this.drawRasterTextureBatch(pass, rasterTextures, rasterResources.length);
+          this.performanceProfiler?.add("rasterTextureBatches");
+          this.performanceProfiler?.add("rasterTextureBatchInstances", rasterResources.length);
+        } else {
+          this.vectorClipIndex = this.rasterTextureBatchInstances![7];
+          pass.setPipeline(this.rasterPipeline);
+          this.bindVectorClip(pass);
+          this.drawRasterLayerResource(pass, rasterResources[0]);
+        }
+      } finally {
+        this.vectorClipIndex = clip;
+        rasterResources.length = rasterTextures.length = 0;
+      }
+    };
+    const queueRaster = (resource: WebGpuRasterLayerResource): boolean => {
+      if (this.rasterTextureBatchUnavailable || this.rasterTextureBatchPending || !this.canBatchRasterTexture(resource)) return false;
+      // Only a second consecutive image needs a batch shader. While it is
+      // being validated, flush the first image and draw this one normally.
+      if (rasterResources.length === 1 && !this.ensureRasterTextureBatchPipeline()) return false;
+      let slot = rasterTextures.indexOf(resource.texture);
+      if (rasterResources.length === RASTER_BATCH_INSTANCES ||
+          slot < 0 && rasterTextures.length === this.rasterTextureBatchTextureLimit) {
+        flushRaster(); slot = -1;
+      }
+      if (slot < 0) { slot = rasterTextures.length; rasterTextures.push(resource.texture); }
+      const floats = RASTER_TEXTURE_BATCH_WGPU_INSTANCE_FLOATS, offset = rasterResources.length * floats;
+      const data = this.rasterTextureBatchInstances ??= new Float32Array(RASTER_BATCH_INSTANCES * floats);
+      const uniforms = resource.uniforms!;
+      // Matrix, opacity, then this paint's clip root, the tile corners and the slot.
+      data.set(uniforms.subarray(0, 7), offset);
+      data[offset + 7] = this.vectorClipIndex;
+      data.set(uniforms.subarray(8, 16), offset + 8);
+      data[offset + 16] = slot; data[offset + 17] = resource.nearest ? 1 : 0;
+      data[offset + 18] = data[offset + 19] = 0;
+      rasterResources.push(resource);
+      return true;
+    };
     const draw = (run: NonNullable<VectorScene["drawRuns"]>[number], multiplyPass?: 0 | 1): void => {
+      if (run.kind !== "raster" || run.blendMode || multiplyPass !== undefined) flushRaster();
       this.vectorClipIndex = run.clipIndex ?? -1;
       const pipeline = run.kind === "fill" && this.fillRenderingEnabled ? this.fillPipeline
         : run.kind === "stroke" && this.strokeRenderingEnabled ? this.strokePipeline
@@ -4362,11 +4510,16 @@ export class WebGpuPdfRenderer {
       const bindGroup = run.kind === "fill" ? this.fillBindGroup
         : run.kind === "stroke" ? (plan ? this.vectorLodLevelResources[0]?.bindGroup : null) ?? this.strokeBindGroupAll : this.textBindGroup;
       if (pipeline && bindGroup) {
+        // Plan batches carry selected IDs; canonical text paints, such as
+        // soft-mask contents, draw the same selection in glyph order.
+        const range = run.kind === "text" && this.vectorClipIndex !== -2 ? this.canonicalTextLodRange(run) : null;
+        const first = range?.start ?? run.first, count = range?.count ?? run.count;
+        if (count === 0) return;
         pass.setPipeline(multiplyPass === undefined ? pipeline : this.multiplyPipeline(pipeline, multiplyPass));
         this.bindVectorClip(pass);
         pass.setBindGroup(0, bindGroup);
         if (run.kind === "fill") this.paintFolds?.bind(pass, 2);
-        pass.draw(4, run.count, 0, run.first);
+        pass.draw(4, count, 0, first);
         this.frameDrawCalls += 1;
         if (run.kind === "stroke") strokes += run.count;
       } else {
@@ -4375,6 +4528,7 @@ export class WebGpuPdfRenderer {
             const batch = multiplyPass === undefined && !paintVisibility.requiresCompositing
               ? this.rasterStripResources?.get(index) : undefined;
             if (batch && batch.first + batch.count <= run.first + run.count) {
+              flushRaster();
               pass.setPipeline(this.rasterStripPipeline);
               this.bindVectorClip(pass);
               pass.setBindGroup(0, batch.bindGroup);
@@ -4385,6 +4539,8 @@ export class WebGpuPdfRenderer {
             }
             const resource = this.rasterLayerResources[index];
             if (resource) {
+              if (multiplyPass === undefined && !run.blendMode && queueRaster(resource)) continue;
+              flushRaster();
               pass.setPipeline(multiplyPass === undefined ? this.rasterPipeline : this.multiplyPipeline(this.rasterPipeline, multiplyPass));
               this.bindVectorClip(pass);
               this.drawRasterLayerResource(pass, resource, multiplyPass);
@@ -4404,14 +4560,15 @@ export class WebGpuPdfRenderer {
       try {
         const colorBatchingEnabled = plan?.colorBatchingEnabled ?? false;
         const blackDarkenSourceOverEnabled = plan?.blackDarkenSourceOverEnabled ?? false;
-        const segments = scenePaintSpanSegments(this.scene!, colorBatchingEnabled, blackDarkenSourceOverEnabled);
-        this.paintCompositor.render(this.scene!, parentPass, this.paintViewportWidth, this.paintViewportHeight,
+        const segments = scenePaintSpanSegments(paintScene(this.scene!, this.paintOrdering), colorBatchingEnabled, blackDarkenSourceOverEnabled);
+        this.paintCompositor.render(paintScene(this.scene!, this.paintOrdering), parentPass, this.paintViewportWidth, this.paintViewportHeight,
           (spanRuns, target, shapeOnly) => {
             pass = shapeOnly ? new Proxy(target, { get: (object, key) => key === "setPipeline"
               ? (pipeline: any) => object.setPipeline(this.getPaintShapePipeline(pipeline))
               : typeof object[key] === "function" ? object[key].bind(object) : object[key] }) : target;
             const previous = strokes;
             submitPaintSpan(spanRuns, plan, segments, this.runLookup, run => draw(run));
+            flushRaster();
             if (shapeOnly) strokes = previous;
           }, condition => condition === undefined || visibility?.conditions[condition] === 1,
           this.orderedRunCuller?.selected ?? null, bounds => ({
@@ -4431,7 +4588,7 @@ export class WebGpuPdfRenderer {
               if (gradient) this.performanceProfiler?.add("computedMasks");
               this.paintFolds?.begin(opacity, gradient ? this.gradientLutView : mask, content, gradient);
               pass = target;
-              try { draw(run); } finally { this.paintFolds?.end(); }
+              try { draw(run); flushRaster(); } finally { this.paintFolds?.end(); }
             }
           }, colorBatchingEnabled, paintVisibility.revision, blackDarkenSourceOverEnabled);
         this.performanceProfiler?.add(this.paintCompositor.paintPlanReused ? "cachedPaintPlans" : "paintPlanBuilds");
@@ -4443,6 +4600,7 @@ export class WebGpuPdfRenderer {
       !this.mixedVectorBatchingUnavailable ? this.prepareMixedVectorBatches(plan) : null;
     for (const run of mixed?.batches ?? plan?.batches ?? runs) {
       if (run.kind === "mixed-vector") {
+        flushRaster();
         pass.setPipeline(this.mixedVectorPipeline);
         pass.setBindGroup(0, this.mixedVectorBindGroup);
         pass.setBindGroup(1, this.mixedVectorClipBindGroup);
@@ -4459,6 +4617,7 @@ export class WebGpuPdfRenderer {
       }
       if (run.kind === "stroke" && this.strokeRenderingEnabled) strokes -= run.count;
     }
+    flushRaster();
     this.vectorClipIndex = -1;
     return strokes;
   }
@@ -4568,7 +4727,10 @@ export class WebGpuPdfRenderer {
     data[8] = this.strokeCurveEnabled ? 1 : 0;
     data[9] = 1.0;
     data[10] = this.textVectorOnly ? 1 : 0;
-    data[11] = prepareTextLodSelection && this.useTextInstanceIndirection ? 1 : 0;
+    // Ordered plan batches read IDs with their clips, which takes precedence;
+    // canonical text paints of an ordered scene read the selection in glyph order.
+    data[11] = (prepareTextLodSelection && this.useTextInstanceIndirection) ||
+      (this.scene?.drawRuns && this.orderedTextLodActive) ? 1 : 0;
     data[12] = this.vectorOverrideColor[0];
     data[13] = this.vectorOverrideColor[1];
     data[14] = this.vectorOverrideColor[2];
@@ -4598,6 +4760,7 @@ export class WebGpuPdfRenderer {
     zoomValue: number
   ): boolean {
     const runtime = this.textLodRuntime;
+    this.orderedTextLodActive = false;
     if (!runtime || !this.textLodGpuActive || this.textLodMode === "off" || !this.textInstanceIdBuffer) {
       this.selectedTextInstanceCount = 0;
       if (this.orderedTextLod) this.orderedBatches?.setTextSelection(null);
@@ -4620,12 +4783,31 @@ export class WebGpuPdfRenderer {
     if (this.orderedTextLod) {
       this.orderedTextLod.update(selection);
       this.orderedBatches?.setTextSelection(this.orderedTextLod);
+      this.orderedTextLodActive = true;
       return true;
     }
     if (selection.changed && selection.instanceIds.length > 0) {
       this.gpuDevice.queue.writeBuffer(this.textInstanceIdBuffer, 0, selection.instanceIds);
     }
     return true;
+  }
+
+  /**
+   * The selected IDs a canonical text paint draws, or null for exact glyphs.
+   * The frame's camera uniform enables this indirection whenever the ordered
+   * selection is active. The selection in glyph order is uploaded once per
+   * change, and only in frames that draw canonical text.
+   */
+  private canonicalTextLodRange(run: VectorDrawRun): { start: number; count: number } | null {
+    const selection = this.orderedTextLod;
+    if (!selection || !this.orderedTextLodActive) return null;
+    const range = selection.canonicalRange(run.first, run.count);
+    const upload = this.canonicalTextLodUpload;
+    if (upload?.selection !== selection || upload.revision !== selection.revision) {
+      if (selection.canonicalIds.length > 0) this.gpuDevice.queue.writeBuffer(this.textInstanceIdBuffer, 0, selection.canonicalIds);
+      this.canonicalTextLodUpload = { selection, revision: selection.revision };
+    }
+    return range;
   }
 
   private updateVectorCompositeUniforms(viewportWidth: number, viewportHeight: number): void {
@@ -4903,7 +5085,7 @@ export class WebGpuPdfRenderer {
     this.runLookup = buildCanonicalRunLookup(scene);
     this.orderedBatches = scene.drawRuns ? new VectorOrderedBatches(scene,
       this.vectorLodRuntime && this.vectorLodRuntime.levels.length > 1 ? this.vectorLodRuntime : null,
-      this.fillDrawData ?? undefined) : null;
+      this.fillDrawData ?? undefined, this.paintOrdering) : null;
     this.orderedRunCuller = this.orderedBatches?.createRunCuller() ?? null;
     if (this.orderedTextLod) this.orderedRunCuller?.includeTextLod(this.orderedTextLod.data);
     this.orderedBatches?.setColorCommutationEnabled(!this.primitiveColors?.has("stroke") &&
@@ -5241,23 +5423,27 @@ export class WebGpuPdfRenderer {
     const maxPages = Math.floor(Math.min(this.gpuDevice.limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024,
       this.gpuDevice.limits.maxBufferSize ?? 256 * 1024 * 1024) / 32);
     if (maxPages < 1) throw new Error("WebGPU buffer limits cannot hold a page background rectangle.");
-    const instances = new Float32Array(Math.min(rects.length / 4, maxPages) * 8);
+    const instances = new Float32Array(Math.floor(rects.length / 4) * 8);
     let count = 0;
+    for (let i = 0; i + 3 < rects.length; i += 4) {
+      const minX = rects[i], minY = rects[i + 1], maxX = rects[i + 2], maxY = rects[i + 3];
+      if (![minX, minY, maxX, maxY].every(Number.isFinite)) continue;
+      instances[count * 8] = minX;
+      instances[count * 8 + 1] = minY;
+      instances[count * 8 + 2] = Math.max(maxX - minX, 1e-6);
+      instances[count * 8 + 3] = Math.max(maxY - minY, 1e-6);
+      instances[count * 8 + 4] = scene.pendingPagePreviews?.[i / 4] ? 1 : 0;
+      count++;
+    }
+    this.pageBackgroundInstances = instances.slice(0, count * 8);
+    this.pageBackgroundChunkPages = maxPages;
+    this.pageBackgroundVisiblePages = new Uint32Array(count);
+    this.pageBackgroundVisibleCount = -1;
     try {
-      for (let i = 0; i + 3 < rects.length; i += 4) {
-        const minX = rects[i], minY = rects[i + 1], maxX = rects[i + 2], maxY = rects[i + 3];
-        if (![minX, minY, maxX, maxY].every(Number.isFinite)) continue;
-        instances[count * 8] = minX;
-        instances[count * 8 + 1] = minY;
-        instances[count * 8 + 2] = Math.max(maxX - minX, 1e-6);
-        instances[count * 8 + 3] = Math.max(maxY - minY, 1e-6);
-        instances[count * 8 + 4] = scene.pendingPagePreviews?.[i / 4] ? 1 : 0;
-        if (++count === maxPages) {
-          this.pageBackgroundResources.push(this.createPageBackgroundResource(instances));
-          count = 0;
-        }
+      // The visible pages fill these chunks in order, so they never outgrow them.
+      for (let first = 0; first < count; first += maxPages) {
+        this.pageBackgroundResources.push(this.createPageBackgroundResource(Math.min(count - first, maxPages)));
       }
-      if (count) this.pageBackgroundResources.push(this.createPageBackgroundResource(instances.subarray(0, count * 8)));
     } catch (error) {
       this.destroyPageBackgroundResources();
       throw error;
@@ -5283,11 +5469,10 @@ export class WebGpuPdfRenderer {
     this.pageBackgroundPipeline = this.createPipeline(createRasterShaderSource(true), "vsMain", "fsMain", layout, true);
   }
 
-  private createPageBackgroundResource(instances: Float32Array): WebGpuPageBackgroundResource {
+  private createPageBackgroundResource(capacityPages: number): WebGpuPageBackgroundResource {
     const usage = (globalThis as any).GPUBufferUsage;
-    const instanceBuffer = this.gpuDevice.createBuffer({ size: instances.byteLength, usage: usage.STORAGE | usage.COPY_DST });
+    const instanceBuffer = this.gpuDevice.createBuffer({ size: capacityPages * 32, usage: usage.STORAGE | usage.COPY_DST });
     try {
-      this.gpuDevice.queue.writeBuffer(instanceBuffer, 0, instances);
       const bindGroup = this.gpuDevice.createBindGroup({
         layout: this.pageBackgroundPipeline.getBindGroupLayout(0),
         entries: [
@@ -5298,7 +5483,7 @@ export class WebGpuPdfRenderer {
           { binding: 4, resource: { buffer: this.pagePlaceholderUniformBuffer } }
         ]
       });
-      return { count: instances.length / 8, instanceBuffer, bindGroup };
+      return { count: 0, instanceBuffer, bindGroup };
     } catch (error) {
       instanceBuffer.destroy();
       throw error;
@@ -5454,6 +5639,7 @@ export class WebGpuPdfRenderer {
 
   private destroyRasterLayerResources(): void {
     this.destroyRasterStripResources();
+    this.destroyRasterTextureBatchSlots();
     for (const layer of this.rasterLayerResources) destroyRasterLayerResource(layer);
     this.rasterResourceCache?.clear();
     this.rasterLayerResources = [];
@@ -5465,6 +5651,131 @@ export class WebGpuPdfRenderer {
       batch.instanceBuffer.destroy();
     }
     this.rasterStripResources?.clear();
+  }
+
+  private destroyRasterTextureBatchSlots(): void {
+    for (const slot of this.rasterTextureBatchSlots) slot.buffer.destroy();
+    this.rasterTextureBatchSlots = [];
+  }
+
+  /** Whether a whole single-tile image can join a texture batch. */
+  private canBatchRasterTexture(resource: WebGpuRasterLayerResource): boolean {
+    const uniforms = resource.uniforms;
+    // Monochrome, compressed-opaque, repeated, tiled and coverage images keep their own shader paths.
+    return !!uniforms && uniforms[7] === 0 && uniforms[16] === 0 && !resource.repeatBuffer &&
+      !resource.extraTiles?.length && !resource.compressionFormat && !resource.coverageTexture;
+  }
+
+  private ensureRasterTextureBatchPipeline(): boolean {
+    if (this.rasterTextureBatchPipeline) return true;
+    if (this.rasterTextureBatchUnavailable || this.rasterTextureBatchPending) return false;
+    const device = this.gpuDevice;
+    const scoped = typeof device.pushErrorScope === "function";
+    const fallback = (error: unknown) => {
+      if (this.isDisposed) return;
+      this.rasterTextureBatchPending = false;
+      this.rasterTextureBatchUnavailable = true;
+      this.rasterTextureBatchLayout = null;
+      console.warn("[HEPR] WebGPU raster texture batching unavailable; drawing original image layers.", error);
+    };
+    if (scoped) device.pushErrorScope("validation");
+    let pipeline: any;
+    try {
+      const limits = device.limits ?? {};
+      // The fragment stage also samples the clip store.
+      const limit = Math.min(RASTER_BATCH_TEXTURES, Math.floor(Number(limits.maxSampledTexturesPerShaderStage ?? 16)) - 2);
+      if (!(limit >= 2) || Number(limits.maxSamplersPerShaderStage ?? 16) < 2) {
+        throw new Error("the device samples too few textures per shader stage");
+      }
+      const stage = (globalThis as any).GPUShaderStage;
+      this.rasterTextureBatchLayout = device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: stage.VERTEX, buffer: { type: "uniform", minBindingSize: CAMERA_UNIFORM_BUFFER_BYTES } },
+        { binding: 1, visibility: stage.VERTEX, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: stage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 3, visibility: stage.FRAGMENT, sampler: { type: "filtering" } },
+        ...Array.from({ length: limit }, (_, slot) => ({ binding: RASTER_TEXTURE_BATCH_WGPU_FIRST_TEXTURE_BINDING + slot,
+          visibility: stage.FRAGMENT, texture: { sampleType: "float" } }))
+      ] });
+      const layout = device.createPipelineLayout({
+        bindGroupLayouts: [this.rasterTextureBatchLayout, this.vectorClipBindGroupLayout]
+      });
+      pipeline = this.createPipeline(createRasterTextureBatchWgsl(limit), "vsMain", "fsMain", layout, true);
+      this.rasterTextureBatchTextureLimit = limit;
+    } catch (error) {
+      if (scoped) void device.popErrorScope().catch(() => {}); // Report the original exception below.
+      fallback(error);
+      return false;
+    }
+    if (!scoped) { this.rasterTextureBatchPipeline = pipeline; return true; }
+    // createRenderPipeline can return an invalid object without throwing.
+    // Publishing it before validation would invalidate the entire frame.
+    this.rasterTextureBatchPending = true;
+    const validation: Promise<unknown> = device.popErrorScope();
+    void validation.then(error => {
+      if (this.isDisposed) return;
+      if (error) { fallback(error); return; }
+      this.rasterTextureBatchPending = false;
+      this.rasterTextureBatchPipeline = pipeline;
+      this.requestFrame();
+    }, fallback);
+    return false;
+  }
+
+  /**
+   * Draws the queued whole images with one instanced call. Each frame's
+   * batches take consecutive slots, whose instance buffers and bind groups
+   * persist, so unchanged batches upload and bind nothing new.
+   */
+  private drawRasterTextureBatch(pass: any, textures: readonly any[], count: number): void {
+    const usage = (globalThis as any).GPUBufferUsage;
+    const floats = RASTER_TEXTURE_BATCH_WGPU_INSTANCE_FLOATS, length = count * floats;
+    let slot = this.rasterTextureBatchSlots[this.rasterTextureBatchCursor];
+    if (!slot || slot.data.length < length) {
+      // Most batches run out of texture slots long before the instance
+      // limit. Grow geometrically and retain that capacity across frames.
+      const data = new Float32Array(2 ** Math.ceil(Math.log2(count)) * floats);
+      const buffer = this.gpuDevice.createBuffer({ size: data.byteLength, usage: usage.STORAGE | usage.COPY_DST });
+      slot?.buffer.destroy();
+      slot = { buffer, bindGroup: null, camera: null, textures: [], data, count: 0 };
+      this.rasterTextureBatchSlots[this.rasterTextureBatchCursor] = slot;
+    }
+    this.rasterTextureBatchCursor++;
+    const data = this.rasterTextureBatchInstances!;
+    let changed = slot.count !== count;
+    for (let i = 0; !changed && i < length; i++) changed = slot.data[i] !== data[i];
+    if (changed) {
+      slot.data.set(data.subarray(0, length));
+      slot.count = count;
+      this.gpuDevice.queue.writeBuffer(slot.buffer, 0, data.subarray(0, length));
+    }
+    const limit = this.rasterTextureBatchTextureLimit;
+    let rebind = !slot.bindGroup || slot.camera !== this.cameraUniformBuffer;
+    for (let i = 0; !rebind && i < limit; i++) rebind = slot.textures[i] !== (textures[i] ?? textures[0]);
+    if (rebind) {
+      // Every declared texture needs a binding; unused slots repeat the first.
+      slot.textures = Array.from({ length: limit }, (_, i) => textures[i] ?? textures[0]);
+      slot.camera = this.cameraUniformBuffer;
+      slot.bindGroup = this.gpuDevice.createBindGroup({ layout: this.rasterTextureBatchLayout, entries: [
+        { binding: 0, resource: { buffer: this.cameraUniformBuffer, size: CAMERA_UNIFORM_BUFFER_BYTES } },
+        { binding: 1, resource: { buffer: slot.buffer } },
+        { binding: 2, resource: this.rasterLayerSampler },
+        { binding: 3, resource: this.rasterLayerNearestSampler },
+        ...slot.textures.map((texture, i) => ({ binding: RASTER_TEXTURE_BATCH_WGPU_FIRST_TEXTURE_BINDING + i,
+          resource: this.rasterTextureView(texture) }))
+      ] });
+    }
+    pass.setPipeline(this.rasterTextureBatchPipeline);
+    pass.setBindGroup(0, slot.bindGroup);
+    // Each instance carries its own clip root; group 1 supplies only the clip store.
+    pass.setBindGroup(1, this.vectorClipBindGroups[1]);
+    pass.draw(4, count, 0, 0);
+    this.frameDrawCalls += 1;
+  }
+
+  private rasterTextureView(texture: any): any {
+    let view = this.rasterTextureViews.get(texture);
+    if (!view) { view = texture.createView(); this.rasterTextureViews.set(texture, view); }
+    return view;
   }
 
   private ensureRasterStripPipeline(): void {
@@ -5521,6 +5832,9 @@ export class WebGpuPdfRenderer {
   private destroyPageBackgroundResources(): void {
     for (const batch of this.pageBackgroundResources) batch.instanceBuffer.destroy();
     this.pageBackgroundResources = [];
+    this.pageBackgroundInstances = new Float32Array(0);
+    this.pageBackgroundVisiblePages = new Uint32Array(0);
+    this.pageBackgroundVisibleCount = -1;
   }
 
   private uploadPageBackgroundTexture(): void {
@@ -5732,7 +6046,8 @@ export class WebGpuPdfRenderer {
         ]
       });
 
-      return { texture, ...(coverageTexture ? { coverageTexture } : {}), uniformBuffer, bindGroup };
+      return { texture, ...(coverageTexture ? { coverageTexture } : {}), uniformBuffer, bindGroup,
+        uniforms: rasterUniforms, nearest: interpolate === false };
     } catch (error) {
       try {
         uniformBuffer.destroy();

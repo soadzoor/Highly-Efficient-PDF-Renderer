@@ -259,10 +259,18 @@ try {
   assert.equal(blackLayer.mesh.children.length, 1, "removing the tint restores the enclosing source-over batch");
   blackLayer.runs.dispose(); blackLayer.clipTexture.dispose();
   const backwardsDarkened = { ...darkened, paintGraph: { roots: [...darkened.paintGraph.roots].reverse() } };
+  const backwardsPlan = new ThreeVectorDrawPlan(backwardsDarkened);
   const backwardsLayer = createLayer(backwardsDarkened, "stroke", "aSegmentIndex", darkened.segmentCount,
-    new ThreeVectorDrawPlan(backwardsDarkened));
+    backwardsPlan);
   assert.equal(backwardsLayer.mesh.children.length, darkened.segmentCount,
     "a reversed public graph cannot batch through a canonical effect span");
+  backwardsPlan.setColorCommutationEnabled(false);
+  assert(backwardsPlan.spanOrdered, "separate single-paint groups are ordered within each span");
+  backwardsPlan.setColorCommutationEnabled(true);
+  refresh(backwardsLayer);
+  assert(!backwardsPlan.spanOrdered, "the merged span reverses its paints again");
+  assert(backwardsLayer.mesh.children.every(mesh => !mesh.userData.heprScheduled),
+    "a rebuilt unscheduled layer must not ask the compositor to sort by source index");
   backwardsLayer.runs.dispose(); backwardsLayer.clipTexture.dispose();
 
   const { VectorOrderedBatches } = await import("../src/vectorOrderedBatches.ts");

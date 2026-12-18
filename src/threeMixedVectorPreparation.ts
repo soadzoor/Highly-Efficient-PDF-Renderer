@@ -8,6 +8,6 @@ export async function compileThreeMixedVectorRoots(host: ThreeShaderCompileHost,
   const inspectable = host as { _pipelines?: object; init?: () => Promise<unknown> };
   if (!inspectable._pipelines && inspectable.init) await inspectable.init();
   signal?.throwIfAborted();
-  if (!host.compileAsync) throw new Error("The host cannot verify optional mixed vector pipelines.");
-  await compileThreeMaterialRoots(host, camera, roots, { signal, verifyMixedPipelines: true });
+  if (!host.compileAsync) throw new Error("The host cannot verify optional PDF pipelines.");
+  await compileThreeMaterialRoots(host, camera, roots, { signal, verifyPipelines: true });
 }

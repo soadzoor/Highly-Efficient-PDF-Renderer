@@ -8,7 +8,7 @@ export interface ThreeShaderCompileHost {
 export interface ThreeShaderCompileOptions {
   signal?: AbortSignal;
   targetScene?: THREE.Scene;
-  verifyMixedPipelines?: boolean;
+  verifyPipelines?: boolean;
 }
 
 type ProgramMaterials = Map<string, THREE.Material>;
@@ -108,10 +108,10 @@ export async function compileThreeMaterialRoots(host: ThreeShaderCompileHost, ca
       scene.add(mesh);
     }
   });
-  if (!scene.children.length && !options.verifyMixedPipelines) return;
+  if (!scene.children.length && !options.verifyPipelines) return;
   const retained = retainedPrograms.get(host);
   const pending = retained && new Map<string, THREE.Material>();
-  const pipelines = observeThreeWebGpuWarmup(host, scene.children, options.verifyMixedPipelines === true);
+  const pipelines = observeThreeWebGpuWarmup(host, scene.children, options.verifyPipelines === true);
   try {
     if (retained && pending) addProgramMaterials(scene, retained.materials, pending);
     // Keep the receiver: both renderer implementations read their own state.
