@@ -66,6 +66,9 @@ try {
   }
 
   assert.deepEqual(frame(0, -14, "second page"), [1], "scrolling prepares only the newly visible page");
+  // Frame statistics describe the pages drawn, not the last frame of pages left behind.
+  assert.equal(pdf.getRenderedStrokeSegmentCount(), views[1].getRenderedStrokeSegmentCount(), "stroke statistics count drawn pages");
+  assert.equal(pdf.getTextInstanceStats()?.rendered, views[1].getTextInstanceStats()?.rendered, "text statistics count drawn pages");
   assert.deepEqual(drawn(views[0]), [], "the page left behind leaves the host scene");
   assert(views[0].materialPipelineActive && views[0].paintCompositor, "the page left behind keeps its pipeline and compositor");
   assert(drawn(views[1]).includes(views[1].paintCompositor.mesh));
@@ -78,6 +81,17 @@ try {
   assert.deepEqual(frame(12, 0, "off-page paint"), [0], "paint past the page edge keeps its page in the view");
   assert.deepEqual(frame(20, 0, "empty view"), [], "no page reaches an empty view");
   views.forEach((view, index) => assert.deepEqual(drawn(view), [], `page ${index} draws nothing in an empty view`));
+  assert.equal(pdf.getRenderedStrokeSegmentCount(), 0, "an empty view draws no strokes");
+  // Parking skips pages already parked, but not content attached to them since.
+  const reattached = views[1].fillMaterialLayer.mesh;
+  views[1].add(reattached);
+  assert.deepEqual(frame(20, 0, "content attached while parked"), []);
+  assert.notEqual(reattached.parent, views[1], "content attached to a parked page leaves the scene again");
+  // Cached page poses still follow the document's own transform.
+  pdf.position.set(-30, 0, 0);
+  assert.deepEqual(frame(0, 0, "moved document"), [], "moving the document carries its unmoved pages out of the view");
+  assert.deepEqual(frame(-30, 0, "moved document"), [0], "unmoved pages are culled where the document put them");
+  pdf.position.set(0, 0, 0);
 
   // Pages may move anywhere; the test follows each page's own world matrix.
   views[4].position.set(12, 0, 0);

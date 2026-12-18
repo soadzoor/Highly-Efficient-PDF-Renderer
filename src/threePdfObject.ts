@@ -383,6 +383,16 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   private viewCullingBounds: { scene: VectorScene; textLod: unknown; bounds: Bounds | null } | null = null;
   /** This page view's data-to-clip transform for the frame, shared by view culling and raster memory planning. */
   private readonly viewClipMatrix = new THREE.Matrix4();
+  /** The pose and data offset {@link viewDataToParent} was composed from, while it is valid. */
+  private readonly viewPose = new Float64Array(13);
+  private viewPoseValid = false;
+  /** Data to the document's local space, recomposed only when the page view moves. */
+  private readonly viewDataToParent = new THREE.Matrix4();
+  /** Children added to this object; parking detaches content again only after one was. */
+  private childAdditions = 0;
+  private parkedChildAdditions = -1;
+  /** Independent page views that prepared and drew the last frame; their statistics describe it. */
+  private independentFramePages: { object: HeprThreePdfObject; view: ScenePageView }[] = [];
   /** Colors changed after page preparation reach only the page views. */
   private pageColorsDiverged = false;
   private readonly pageOverlayObjects: HeprThreePdfObject[] = [];
@@ -571,7 +581,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       if (this.searchHighlightGroup) this.searchHighlightGroup.visible = false;
       if (this.textSelectionHighlightGroup) this.textSelectionHighlightGroup.visible = false;
       if (this.primitiveHighlightLayer) this.primitiveHighlightLayer.mesh.visible = false;
-      this.pagePartition = partition; this.pageViews = prepared; this.pageBatch = batch;
+      this.pagePartition = partition; this.pageViews = prepared; this.pageBatch = batch; this.independentFramePages = [];
       this.applyTextRecognition();
       for (const { object } of prepared) this.add(object);
       if (batch) this.add(batch);
@@ -591,7 +601,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       return Object.freeze(prepared.map(page => page.object));
     } catch (error) {
       this.reportPagePreparationProgress(null);
-      this.pageViews = null; this.pagePartition = null; this.pageBatch = null; this.pageDocumentMode = false;
+      this.pageViews = null; this.pagePartition = null; this.pageBatch = null; this.pageDocumentMode = false; this.independentFramePages = [];
       batch?.removeFromParent();
       if (batch) batch.dispose(); else table?.dispose();
       this.pageMesh.visible = true;
@@ -794,9 +804,30 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     return true;
   }
 
-  /** This frame's data-to-clip transform; the page's own world matrix must be current. */
-  private updateViewClipMatrix(worldToClip: THREE.Matrix4): THREE.Matrix4 {
-    return this.viewClipMatrix.multiplyMatrices(worldToClip, this.matrixWorld).multiply(this.dataToLocalMatrix);
+  /**
+   * This frame's data-to-clip transform. With `parentToClip`, three.js composes
+   * this view's world matrix from its pose under that parent, so an unmoved
+   * view reuses its data-to-parent transform, as the shared page batch does.
+   * Otherwise it reads its own world matrix, updated here.
+   */
+  private updateViewClipMatrix(worldToClip: THREE.Matrix4, parentToClip: THREE.Matrix4 | null): THREE.Matrix4 {
+    const pivot = (this as THREE.Object3D & { pivot?: THREE.Vector3 | null }).pivot;
+    if (!parentToClip || !this.matrixAutoUpdate || !this.matrixWorldAutoUpdate || pivot) {
+      this.viewPoseValid = false;
+      this.updateWorldMatrix(false, false);
+      return this.viewClipMatrix.multiplyMatrices(worldToClip, this.matrixWorld).multiply(this.dataToLocalMatrix);
+    }
+    const p = this.position, q = this.quaternion, s = this.scale, d = this.dataToLocalMatrix.elements, pose = this.viewPose;
+    if (!this.viewPoseValid || pose[0] !== p.x || pose[1] !== p.y || pose[2] !== p.z || pose[3] !== q.x || pose[4] !== q.y ||
+        pose[5] !== q.z || pose[6] !== q.w || pose[7] !== s.x || pose[8] !== s.y || pose[9] !== s.z ||
+        pose[10] !== d[12] || pose[11] !== d[13] || pose[12] !== d[14]) {
+      pose[0] = p.x; pose[1] = p.y; pose[2] = p.z; pose[3] = q.x; pose[4] = q.y; pose[5] = q.z; pose[6] = q.w;
+      pose[7] = s.x; pose[8] = s.y; pose[9] = s.z; pose[10] = d[12]; pose[11] = d[13]; pose[12] = d[14];
+      this.viewPoseValid = true;
+      this.updateMatrix();
+      this.viewDataToParent.multiplyMatrices(this.matrix, this.dataToLocalMatrix);
+    }
+    return this.viewClipMatrix.multiplyMatrices(parentToClip, this.viewDataToParent);
   }
 
   /**
@@ -838,7 +869,12 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
    * cheap, so it is applied every frame the page stays outside.
    */
   private parkIndependentPage(): void {
-    this.detachThreeMaterialObjects();
+    // Content returns only through add(), so without a new child since the
+    // last park there is nothing to detach.
+    if (this.parkedChildAdditions !== this.childAdditions) {
+      this.detachThreeMaterialObjects();
+      this.parkedChildAdditions = this.childAdditions;
+    }
     this.showPageMesh(false);
     if (this.paintCompositor) this.paintCompositor.mesh.visible = false;
     // Its clip-space overlay would otherwise stay where the last frame put it.
@@ -902,13 +938,11 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     if (this.pageBatch) this.pageBatch.visible = false;
     const viewport = readThreeRendererViewportPixels(renderer);
     const worldToClip = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    // Culling and planning read each page's own world matrix; only pages that
-    // draw a frame refresh their descendants.
-    const projections = this.pageViews!.map(({ object }) => {
-      if (!object.visible || object.isDisposed) return null;
-      object.updateWorldMatrix(false, false);
-      return object.updateViewClipMatrix(worldToClip).elements;
-    });
+    const documentToClip = new THREE.Matrix4().multiplyMatrices(worldToClip, this.matrixWorld);
+    // Culling and planning follow each page's pose; only pages that draw a
+    // frame refresh their world matrices and descendants.
+    const projections = this.pageViews!.map(({ object }) => !object.visible || object.isDisposed ? null
+      : object.updateViewClipMatrix(worldToClip, object.parent === this ? documentToClip : null).elements);
     const rasterPlanner = this.rasterMaterialLayer ?? this.pageBatch!.rasterMaterialLayer;
     const allowances = rasterPlanner.planPageMemory(projections, viewport);
     // Only pages that can reach the view prepare and draw a frame. Pages
@@ -918,7 +952,11 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.pageViews!.forEach((page, index) => {
       const object = page.object, projection = projections[index];
       if (object.parent !== this || !projection) return;
-      if (object.mayReachView(projection, viewport)) { pages.push(page); return; }
+      if (object.mayReachView(projection, viewport)) {
+        object.updateWorldMatrix(false, false);
+        pages.push(page);
+        return;
+      }
       object.parkIndependentPage();
       object.rasterMaterialLayer?.setMemoryAllowance(allowances[page.view.pageIndex]);
       // A smaller allowance still releases the texture memory of pages left behind.
@@ -930,6 +968,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       const bz = point.setFromMatrixPosition(b.object.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;
       return az - bz || a.view.pageIndex - b.view.pageIndex;
     });
+    this.independentFramePages = pages;
     pages.forEach(({ object, view }, index) => {
       object.ensureIndependentMaterials();
       object.rasterMaterialLayer.setMemoryAllowance(allowances[view.pageIndex]);
@@ -1180,6 +1219,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     deferredMaterials?: () => ThreePdfMaterialContent
   ) {
     super();
+    this.addEventListener("childadded", () => { this.childAdditions++; });
     this.sourceLabel = loadedScene.sourceLabel;
     this.sourceKind = loadedScene.sourceKind;
     this.rendererType = rendererType;
@@ -2731,7 +2771,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   getRenderedStrokeSegmentCount(): number | null {
     if (!this.strokeRenderingEnabled) return 0;
     if (this.pageBatchActive) return this.pageBatch!.getRenderedStrokeSegmentCount();
-    if (this.pageViews && !this.pageDocumentMode) return this.pageViews.reduce((sum, page) => sum +
+    if (this.pageViews && !this.pageDocumentMode) return this.independentFramePages.reduce((sum, page) => sum +
       (page.object.visible ? page.object.getRenderedStrokeSegmentCount() ?? 0 : 0), 0);
     const mixedCount = this.mixedVectorLayer?.getRenderedStrokeCount();
     if (mixedCount !== null && mixedCount !== undefined) return mixedCount;
@@ -2765,7 +2805,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   getTextInstanceStats(): { rendered: number; total: number; mode: "glyphs" | "greeked" | "mixed" } | null {
     if (this.pageBatchActive) return this.pageBatch!.getTextInstanceStats();
     if (this.pageViews && !this.pageDocumentMode) {
-      const stats = this.pageViews.filter(page => page.object.visible).map(page => page.object.getTextInstanceStats());
+      const stats = this.independentFramePages.filter(page => page.object.visible).map(page => page.object.getTextInstanceStats());
       if (stats.some(value => value === null)) return null;
       const modes = new Set(stats.map(value => value!.mode));
       return { rendered: stats.reduce((sum, value) => sum + value!.rendered, 0), total: this.sceneData.textInstanceCount,
@@ -2822,7 +2862,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
   getNativeDrawStats(): DrawStats | null {
     if (this.pageBatchActive) return this.pageBatch!.getNativeDrawStats();
     if (this.pageViews && !this.pageDocumentMode) {
-      const stats = this.pageViews.filter(page => page.object.visible).map(page => page.object.getNativeDrawStats());
+      const stats = this.independentFramePages.filter(page => page.object.visible).map(page => page.object.getNativeDrawStats());
       if (!stats.length || stats.some(value => !value)) return null;
       return { ...stats[0]!, renderedSegments: stats.reduce((sum, value) => sum + value!.renderedSegments, 0),
         totalSegments: this.sceneData.segmentCount, drawCalls: stats.every(value => value!.drawCalls !== undefined)
@@ -3228,7 +3268,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     for (const page of this.pageViews ?? []) { page.object.removeFromParent(); page.object.dispose(); }
     this.pageBatch?.removeFromParent(); this.pageBatch?.dispose(); this.pageBatch = null; this.pageBatchActive = false;
     this.pageTransforms?.dispose();
-    this.pageViews = null; this.pagePartition = null; this.previewPagePartition = null; this.pagePreparation = null;
+    this.pageViews = null; this.pagePartition = null; this.previewPagePartition = null; this.pagePreparation = null; this.independentFramePages = [];
     this.pageBatchFrameCache = null; this.pageBatchFrameResult = null;
     this.pageBatchFrameSources = []; this.pageBatchFrameSourceViews = null;
     this.searchHighlightMatches = []; this.textSelectionHighlightRects = [];
