@@ -209,7 +209,10 @@ export class ThreePackedDataTextures {
     for (const placement of this.placements) {
       const texture = placement.store.texture;
       if (versions[placement.slot] === texture.version) continue;
-      this.upload(renderer, placement, versions[placement.slot] >= 0);
+      // Partial ranges can describe just the most recent edit. A renderer
+      // that missed an earlier edit needs the entire store again.
+      const previous = versions[placement.slot];
+      this.upload(renderer, placement, previous >= 0 && previous + 1 === texture.version);
       versions[placement.slot] = texture.version;
     }
   }
@@ -221,7 +224,7 @@ export class ThreePackedDataTextures {
     this.lastVersions = null;
   }
 
-  private upload(renderer: THREE.WebGLRenderer, placement: Placement, uploaded: boolean): void {
+  private upload(renderer: THREE.WebGLRenderer, placement: Placement, allowPartial: boolean): void {
     const texture = placement.store.texture;
     const image = texture.image as { data: Float32Array | null; width: number; height: number };
     if (image.width !== placement.width || image.height !== placement.height || !image.data) {
@@ -233,7 +236,7 @@ export class ThreePackedDataTextures {
     this.proxy.image = image;
     const target = this.groups[placement.group].texture;
     const ranges = texture.updateRanges;
-    if (!uploaded || !ranges.length) {
+    if (!allowPartial || !ranges?.length) {
       renderer.copyTextureToTexture(this.proxy, target, null, this.position.set(placement.x, placement.y));
     } else {
       // Ranges count array elements, as Three's own partial uploads do.
@@ -251,7 +254,7 @@ export class ThreePackedDataTextures {
       }
     }
     // The store texture is never uploaded itself; nothing else consumes these.
-    texture.clearUpdateRanges();
+    texture.clearUpdateRanges?.();
     this.proxy.image = { data: null, width: 1, height: 1 };
   }
 

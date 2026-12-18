@@ -422,13 +422,17 @@ function hoistPastDistantComposites(scene: VectorScene, roots: ScenePaintNode[])
     };
     if (node.kind === "group") visit(node.children); else include(leafRun(node));
     if (!measured) { pageOf[index] = UNMEASURED; return; }
+    // Test for emptiness after padding. A hairline just outside its clip
+    // can still cover pixels inside it and must respect nearby composites.
+    box[0] -= margin; box[1] -= margin;
+    box[2] += margin; box[3] += margin;
     if (!(box[0] <= box[2] && box[1] <= box[3])) { pageOf[index] = EMPTY; return; }
     const page = tree.nearest((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5), offset = page * 4;
     pageOf[index] = page;
-    pageBounds[offset] = Math.min(pageBounds[offset], box[0] - margin);
-    pageBounds[offset + 1] = Math.min(pageBounds[offset + 1], box[1] - margin);
-    pageBounds[offset + 2] = Math.max(pageBounds[offset + 2], box[2] + margin);
-    pageBounds[offset + 3] = Math.max(pageBounds[offset + 3], box[3] + margin);
+    pageBounds[offset] = Math.min(pageBounds[offset], box[0]);
+    pageBounds[offset + 1] = Math.min(pageBounds[offset + 1], box[1]);
+    pageBounds[offset + 2] = Math.max(pageBounds[offset + 2], box[2]);
+    pageBounds[offset + 3] = Math.max(pageBounds[offset + 3], box[3]);
   });
   const groups = new Int32Array(pages);
   groupPagesByExtent(pageBounds, groups);

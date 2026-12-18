@@ -846,8 +846,9 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     if (!bounds) return true;
     const m = dataToClip;
     // Expanding each side plane by a few pixels keeps antialiased edges.
-    const marginX = 1 + VIEW_CULLING_MARGIN_PIXELS * 2 / Math.max(1, viewport.width);
-    const marginY = 1 + VIEW_CULLING_MARGIN_PIXELS * 2 / Math.max(1, viewport.height);
+    const margin = VIEW_CULLING_MARGIN_PIXELS + this.rendererConfig.minimumStrokeWidth * 0.5;
+    const marginX = 1 + margin * 2 / Math.max(1, viewport.width);
+    const marginY = 1 + margin * 2 / Math.max(1, viewport.height);
     let left = 0, right = 0, bottom = 0, top = 0;
     for (let corner = 0; corner < 4; corner++) {
       const x = corner & 1 ? bounds.maxX : bounds.minX, y = corner & 2 ? bounds.maxY : bounds.minY;
@@ -1884,7 +1885,8 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.setSearchHighlights(null); this.setTextSelectionHighlights(null);
     this.paintCompositor?.dispose(); this.paintCompositor = null;
     this.pageMesh.removeFromParent(); this.pageMesh.geometry.dispose(); this.pageMesh.material.dispose();
-    this.pageDepthMaterial?.dispose(); this.pageDepthMaterial = null;
+    if (this.pageDepthMaterial !== this.pageMesh.material) this.pageDepthMaterial?.dispose();
+    this.pageDepthMaterial = null;
     for (const root of this.listThreeMaterialObjects()) root.removeFromParent();
     this.rasterMaterialLayer.dispose(); this.gradientMaterialLayer.dispose(); this.fillMaterialLayer.dispose();
     this.strokeMaterialLayer?.dispose(); this.triangleStrokeLayer?.dispose();
@@ -3338,7 +3340,8 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     this.pageMesh.onBeforeRender = () => {};
     this.pageMesh.geometry.dispose();
     this.pageMesh.material.dispose();
-    this.pageDepthMaterial?.dispose(); this.pageDepthMaterial = null;
+    if (this.pageDepthMaterial !== this.pageMesh.material) this.pageDepthMaterial?.dispose();
+    this.pageDepthMaterial = null;
     this.rasterMaterialLayer?.dispose();
     this.paintCompositor?.dispose();
     this.paintCompositor = null;
@@ -4201,7 +4204,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       );
       const previousMaterial = this.pageMesh.material;
       this.pageMesh.material = createTexturedPageMaterial(this.renderTexture);
-      previousMaterial.dispose();
+      if (previousMaterial !== this.pageDepthMaterial) previousMaterial.dispose();
     }
 
     this.pageMesh.frustumCulled = true;

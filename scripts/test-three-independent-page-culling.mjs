@@ -93,6 +93,13 @@ try {
   assert.deepEqual(frame(20, 0, "empty view"), [], "no page reaches an empty view");
   views.forEach((view, index) => assert.deepEqual(drawn(view), [], `page ${index} draws nothing in an empty view`));
   assert.equal(pdf.getRenderedStrokeSegmentCount(), 0, "an empty view draws no strokes");
+  // At 64 pixels across 12 units, the left page edge is 5.33 pixels
+  // outside this view. A widened stroke can still cover the edge.
+  assert.deepEqual(frame(-12, 0, "ordinary width"), []);
+  views[0].setMinimumStrokeWidth(32);
+  assert.deepEqual(frame(-12, 0, "widened strokes"), [0]);
+  views[0].setMinimumStrokeWidth(0);
+  assert.deepEqual(frame(-12, 0, "restored width"), []);
   // Parking skips pages already parked, but not content attached to them since.
   const reattached = views[1].fillMaterialLayer.mesh;
   views[1].add(reattached);
@@ -117,7 +124,18 @@ try {
   assert.deepEqual(composite.matrixWorld.elements, views[5].matrixWorld.clone().multiply(composite.matrix).elements,
     "content attached during the hook follows its page in the same frame");
 
+  // Model WebGPU's active depth material using the mock host. One page
+  // keeps drawing with it, the other temporarily displays a texture.
+  const disposals = [0, 0];
+  for (const [index, page] of [views[0], views[5]].entries()) {
+    page.pageDepthMaterial = page.pageMesh.material;
+    page.pageDepthMaterial.addEventListener("dispose", () => { disposals[index]++; });
+  }
+  views[5].configureNativeTexturePipeline();
+  assert.notEqual(views[5].pageMesh.material, views[5].pageDepthMaterial);
+  assert.deepEqual(disposals, [0, 0], "texture fallback retains the cached depth material");
   pdf.dispose();
+  assert.deepEqual(disposals, [1, 1], "active and cached depth materials dispose once each");
   console.log("Independent page views outside the view skip their frame and leave the host scene.");
 } finally {
   hooks.deregister();
@@ -171,7 +189,7 @@ function fixture(buildStrokeScene) {
     textGlyphSegmentsA: glyphA, textGlyphSegmentsB: glyphB,
     clipPaths: [{ parent: -1, fillRule: 0, edges: f([0, 0, 10, 0, 10, 0, 10, 10, 10, 10, 0, 10, 0, 10, 0, 0]) }],
     drawRuns: [
-      { kind: "stroke", first: 0, count: 1, clipIndex: 0 },
+      { kind: "stroke", first: 0, count: 1 },
       { kind: "fill", first: 0, count: 1 },
       { kind: "text", first: 0, count: 1, clipIndex: 0 }
     ],

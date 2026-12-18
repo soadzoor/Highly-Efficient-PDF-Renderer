@@ -190,6 +190,31 @@ try {
   pack.sync(renderer);
   assert.equal(renderer.copies.length, 0);
 
+  // An idle renderer can miss an entire edit. The latest range alone
+  // cannot bring its older copy up to date.
+  segments.image.data[0] = -3;
+  segments.addUpdateRange(0, 4);
+  segments.needsUpdate = true;
+  pack.sync(renderer);
+  segments.image.data[4] = -4;
+  segments.addUpdateRange(4, 4);
+  segments.needsUpdate = true;
+  pack.sync(other);
+  assertPackedReads(pack, other, stores);
+  pack.sync(renderer);
+  assertPackedReads(pack, renderer, stores);
+
+  // Texture update ranges are optional on older Three.js releases.
+  const legacy = store("uLegacy", 2, 1);
+  legacy.texture.updateRanges = legacy.texture.clearUpdateRanges = undefined;
+  const legacyPack = new ThreePackedDataTextures("Legacy", [legacy]);
+  legacyPack.sync(renderer);
+  legacy.texture.image.data[1] = -5;
+  legacy.texture.needsUpdate = true;
+  legacyPack.sync(renderer);
+  assertPackedReads(legacyPack, renderer, [legacy]);
+  legacyPack.dispose();
+
   // A store that changed size keeps its earlier data and warns once.
   const warnings = [], warn = console.warn;
   console.warn = message => warnings.push(String(message));

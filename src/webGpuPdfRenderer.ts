@@ -1293,8 +1293,9 @@ export class WebGpuPdfRenderer {
   private rasterTextureBatchPipeline: any = null;
   private rasterTextureBatchLayout: any = null;
   /** Distinct textures one batch samples, from the device's per-stage limit. */
-  private rasterTextureBatchTextureLimit = 0;
+  private rasterTextureBatchTextureLimit = RASTER_BATCH_TEXTURES;
   private rasterTextureBatchUnavailable = false;
+  private rasterTextureBatchPending = false;
   private rasterTextureBatchSlots: WebGpuRasterTextureBatchSlot[] = [];
   private rasterTextureBatchCursor = 0;
   private rasterTextureBatchInstances: Float32Array | null = null;
@@ -4462,7 +4463,10 @@ export class WebGpuPdfRenderer {
       }
     };
     const queueRaster = (resource: WebGpuRasterLayerResource): boolean => {
-      if (!this.canBatchRasterTexture(resource) || !this.ensureRasterTextureBatchPipeline()) return false;
+      if (this.rasterTextureBatchUnavailable || this.rasterTextureBatchPending || !this.canBatchRasterTexture(resource)) return false;
+      // Only a second consecutive image needs a batch shader. While it is
+      // being validated, flush the first image and draw this one normally.
+      if (rasterResources.length === 1 && !this.ensureRasterTextureBatchPipeline()) return false;
       let slot = rasterTextures.indexOf(resource.texture);
       if (rasterResources.length === RASTER_BATCH_INSTANCES ||
           slot < 0 && rasterTextures.length === this.rasterTextureBatchTextureLimit) {
@@ -5648,16 +5652,27 @@ export class WebGpuPdfRenderer {
 
   private ensureRasterTextureBatchPipeline(): boolean {
     if (this.rasterTextureBatchPipeline) return true;
-    if (this.rasterTextureBatchUnavailable) return false;
+    if (this.rasterTextureBatchUnavailable || this.rasterTextureBatchPending) return false;
+    const device = this.gpuDevice;
+    const scoped = typeof device.pushErrorScope === "function";
+    const fallback = (error: unknown) => {
+      if (this.isDisposed) return;
+      this.rasterTextureBatchPending = false;
+      this.rasterTextureBatchUnavailable = true;
+      this.rasterTextureBatchLayout = null;
+      console.warn("[HEPR] WebGPU raster texture batching unavailable; drawing original image layers.", error);
+    };
+    if (scoped) device.pushErrorScope("validation");
+    let pipeline: any;
     try {
-      const limits = this.gpuDevice.limits ?? {};
+      const limits = device.limits ?? {};
       // The fragment stage also samples the clip store.
       const limit = Math.min(RASTER_BATCH_TEXTURES, Math.floor(Number(limits.maxSampledTexturesPerShaderStage ?? 16)) - 2);
       if (!(limit >= 2) || Number(limits.maxSamplersPerShaderStage ?? 16) < 2) {
         throw new Error("the device samples too few textures per shader stage");
       }
       const stage = (globalThis as any).GPUShaderStage;
-      this.rasterTextureBatchLayout = this.gpuDevice.createBindGroupLayout({ entries: [
+      this.rasterTextureBatchLayout = device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: stage.VERTEX, buffer: { type: "uniform", minBindingSize: CAMERA_UNIFORM_BUFFER_BYTES } },
         { binding: 1, visibility: stage.VERTEX, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: stage.FRAGMENT, sampler: { type: "filtering" } },
@@ -5665,18 +5680,29 @@ export class WebGpuPdfRenderer {
         ...Array.from({ length: limit }, (_, slot) => ({ binding: RASTER_TEXTURE_BATCH_WGPU_FIRST_TEXTURE_BINDING + slot,
           visibility: stage.FRAGMENT, texture: { sampleType: "float" } }))
       ] });
-      const layout = this.gpuDevice.createPipelineLayout({
+      const layout = device.createPipelineLayout({
         bindGroupLayouts: [this.rasterTextureBatchLayout, this.vectorClipBindGroupLayout]
       });
-      this.rasterTextureBatchPipeline = this.createPipeline(createRasterTextureBatchWgsl(limit), "vsMain", "fsMain", layout, true);
+      pipeline = this.createPipeline(createRasterTextureBatchWgsl(limit), "vsMain", "fsMain", layout, true);
       this.rasterTextureBatchTextureLimit = limit;
-      return true;
     } catch (error) {
-      this.rasterTextureBatchUnavailable = true;
-      this.rasterTextureBatchLayout = null;
-      console.warn("[HEPR] WebGPU raster texture batching unavailable; drawing original image layers.", error);
+      if (scoped) void device.popErrorScope().catch(() => {}); // Report the original exception below.
+      fallback(error);
       return false;
     }
+    if (!scoped) { this.rasterTextureBatchPipeline = pipeline; return true; }
+    // createRenderPipeline can return an invalid object without throwing.
+    // Publishing it before validation would invalidate the entire frame.
+    this.rasterTextureBatchPending = true;
+    const validation: Promise<unknown> = device.popErrorScope();
+    void validation.then(error => {
+      if (this.isDisposed) return;
+      if (error) { fallback(error); return; }
+      this.rasterTextureBatchPending = false;
+      this.rasterTextureBatchPipeline = pipeline;
+      this.requestFrame();
+    }, fallback);
+    return false;
   }
 
   /**
@@ -5688,10 +5714,14 @@ export class WebGpuPdfRenderer {
     const usage = (globalThis as any).GPUBufferUsage;
     const floats = RASTER_TEXTURE_BATCH_WGPU_INSTANCE_FLOATS, length = count * floats;
     let slot = this.rasterTextureBatchSlots[this.rasterTextureBatchCursor];
-    if (!slot) {
-      slot = { buffer: this.gpuDevice.createBuffer({ size: RASTER_BATCH_INSTANCES * floats * 4, usage: usage.STORAGE | usage.COPY_DST }),
-        bindGroup: null, camera: null, textures: [], data: new Float32Array(RASTER_BATCH_INSTANCES * floats), count: 0 };
-      this.rasterTextureBatchSlots.push(slot);
+    if (!slot || slot.data.length < length) {
+      // Most batches run out of texture slots long before the instance
+      // limit. Grow geometrically and retain that capacity across frames.
+      const data = new Float32Array(2 ** Math.ceil(Math.log2(count)) * floats);
+      const buffer = this.gpuDevice.createBuffer({ size: data.byteLength, usage: usage.STORAGE | usage.COPY_DST });
+      slot?.buffer.destroy();
+      slot = { buffer, bindGroup: null, camera: null, textures: [], data, count: 0 };
+      this.rasterTextureBatchSlots[this.rasterTextureBatchCursor] = slot;
     }
     this.rasterTextureBatchCursor++;
     const data = this.rasterTextureBatchInstances!;

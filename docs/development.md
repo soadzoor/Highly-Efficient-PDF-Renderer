@@ -303,6 +303,11 @@ those levels merge strokes across paints. Span ids still rise along the graph,
 and each span still lists its paints in source order, so batch builders and the
 scheduler take paints in span order (`orderRunsBySpan`) rather than source
 order, and `scenePaintGraphSpanOrdered` replaces the old source-order check.
+The graph tests clipped bounds for emptiness after applying the coverage
+margin so an antialiased hairline near a clip can still constrain paint order.
+If a custom graph reverses paints within a span, native renderers submit
+individual paints and Three.js uses graph neighbours for batching. The plans
+repeat this check when colour changes alter the span boundaries.
 Arbitrary WebGL local-to-clip projections keep the original global order.
 The draw list is reused until visibility, LOD, or the AA scale bucket changes.
 Stroke paint ranks are computed at scene setup. When selection changes, a
@@ -367,9 +372,11 @@ visual checks remain manual.
 Native WebGPU image texture batches (`nativeRasterTextureBatchWebGpuShader.ts`)
 mirror the WebGL batch: `queueRaster` collects consecutive whole images with each
 paint's clip root, and `flushRaster` draws them before any other paint, blend,
-Multiply pass or compositor span. Per-frame slots keep their instance buffer and
-bind group, upload only changed instance data and rebind only when a texture or
-the camera buffer changes. The shape-only pipeline variant drops paint opacity
+Multiply pass or compositor span. The second eligible image triggers pipeline
+validation. Images keep their individual draws until validation succeeds.
+Each slot grows its CPU and GPU instance buffers to the next power of two as
+needed, uploads only changed instance data and rebinds only when a texture or
+buffer changes. The shape-only pipeline variant drops paint opacity
 through `pdfShapeCoverageWgsl`. Three.js image texture batches
 (`threeRasterTextureBatches.ts`) reuse the native batch shader in WebGL, with
 constants for whole-image quads. In WebGPU,
@@ -412,8 +419,10 @@ layer of a kind shares one program. They are separate vectors rather than one
 array because Three skips re-sending an unchanged vector uniform but re-sends
 arrays on every material switch; an array cost as much as the rebinds it saved. `bindThreePackedData` uploads changed stores from
 `material.onBeforeRender`, comparing `texture.version` per renderer: keyed by
-`renderer.properties`, which a restored context replaces. Uploads honour
-`updateRanges` as row copies. Material clones do not keep `onBeforeRender`, so
+`renderer.properties`, which a restored context replaces. Uploads use
+`updateRanges` for row copies only on consecutive versions. A renderer that
+misses an edit or lacks update ranges receives the whole changed store.
+Material clones do not keep `onBeforeRender`, so
 clip and Multiply clones call `copyThreePackedData`. The mixed vector material
 rewrites its shaders with both the fill and the stroke pack. Text layers share
 the glyph-outline pack through their shared glyph resources. Text instance

@@ -138,6 +138,17 @@ try {
     shape([...linked.p0, linked.multiply, ...linked.p1, ...linked.p3, linked.wide, ...linked.p2]),
     "pages linked through an overlapping paint keep their order around the composite");
 
+  // The hairline's center misses its clip by 0.1 units, but its coverage
+  // can still reach the Multiply paint inside the clip.
+  const clipped = build(({ add, plain }) => [
+    ...plain(0, 1024),
+    add("fill", [155, 5, 160, 10], { blendMode: "Multiply" }),
+    add("stroke", [160.1, 5, 160.1, 10], { clipIndex: 0 })
+  ]);
+  clipped.clipPaths = [{ parent: -1, edges: new Float32Array([150, 0, 160, 0, 160, 10, 150, 10, 150, 0]) }];
+  assert.deepEqual(shape(normalizeScenePaintGraph(clipped)).slice(-2), [1024, 1025],
+    "clipping before applying the coverage margin must not move a hairline across a composite");
+
   // Vector LOD may merge consecutive strokes of adjacent runs, so such runs
   // move together: the page-3 stroke follows the page-1 stroke after the
   // composite, and the rest of page 3 follows it.

@@ -2108,6 +2108,7 @@ export class WebGlPdfRenderer {
     this.textLodRuntime?.dispose();
     this.orderedTextLod = null;
     this.orderedTextLodActive = false;
+    this.canonicalTextLodUpload = null;
     const lodStarted = performance.now();
     // Compositor spans draw the plan's selected exact/coarse IDs, and canonical
     // fallbacks (soft-mask contents, knockout objects) the same selection in

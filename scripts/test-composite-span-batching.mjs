@@ -497,6 +497,23 @@ try {
   assert.deepEqual(unordered, spans[0], "an out-of-order plan is not used");
   plan.spanOrdered = true;
 
+  // Sorting by span makes the group come first, but it cannot reverse the
+  // two overlapping paints within the group. The graph must still decide.
+  const reversed = { ...createEmptyVectorScene(), pageRects: scene.pageRects, drawRuns: [
+    { kind: "fill", first: 0, count: 1 }, { kind: "fill", first: 1, count: 1 }, { kind: "fill", first: 2, count: 1 }
+  ], fillPathCount: 3, fillPathMetaA: new Float32Array(12), fillPathMetaC: new Float32Array(12),
+    fillPathMetaB: Float32Array.of(10, 10, 1, 0, 10, 10, 0, 1, 10, 10, 0, 0),
+    paintGraph: { roots: [group([draw(1), draw(0)], { alpha: 0.5 }), draw(2)] } };
+  const reversedPlan = new VectorOrderedBatches(reversed, null);
+  const reversedLookup = buildCanonicalRunLookup(reversed);
+  for (const scale of [null, 0.1]) {
+    reversedPlan.update(reversed.drawRuns, scale);
+    const draws = [];
+    submitPaintSpan([reversed.drawRuns[1], reversed.drawRuns[0]], reversedPlan, reversedPlan.segments, reversedLookup,
+      run => draws.push(run));
+    assert.deepEqual(draws, [reversed.drawRuns[1], reversed.drawRuns[0]], "a reversed span keeps graph order");
+  }
+
   const singleton = [];
   submitPaintSpan([runs[0]], plan, segments, lookup, run => singleton.push(run));
   assert.deepEqual(singleton, [runs[0]], "one canonical run cannot expand into neighbouring paints");

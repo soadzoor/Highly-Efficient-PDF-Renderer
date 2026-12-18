@@ -28,8 +28,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   batch in place. Monochrome, compressed, tiled, repeated and blended images
   still draw on their own, as do nearest-filtered images in Three.js. Native
   WebGPU batches fewer textures on devices that sample fewer than 16 per shader
-  stage. If a batch shader cannot be prepared, a warning is logged and the
-  original image draws remain.
+  stage. Native WebGPU draws images individually until the batch pipeline
+  passes validation and grows each instance buffer as its batches grow. If
+  native validation or Three.js batch construction fails, the renderer logs
+  a warning and keeps the original image draws.
 - Spend less CPU per composited Three.js frame. The compositor reuses cached
   draw selections for recorded paint spans without re-checking every run, or
   the instance data of a batch it draws whole, and keeps doing so after the set
@@ -54,7 +56,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   in headless Chrome on WSL's D3D12 path. Values and rendering are unchanged. Stores are uploaded straight from their existing arrays, so CPU
   memory does not grow. GPU memory grows only by the gaps between packed stores,
   0.8% of texture allocations in that document. Load-memory diagnostics count
-  the packed textures instead of the stores they replace. WebGPU is unchanged.
+  the packed textures instead of the stores they replace. Renderers that
+  missed edits or lack partial texture updates refresh the whole changed
+  store. WebGPU is unchanged.
 - Batch more of a composited book's content together. A transparency group or
   a paint with its own blend mode ends the stretch of paints that can share
   batched draws, so a handful of them scattered through a book split every
@@ -71,7 +75,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   screen. Below that, only paints a fraction of a pixel apart can swap order,
   as the scheduler already allows. At the ISO overview, 39 pixels change by at
   most 5 of 255 levels. Scenes eligible for Vector LOD overview levels keep
-  their order.
+  their order. Clipped hairlines keep their place when their antialiased
+  edges can touch a composite. Custom paint graphs that reverse paints
+  within a span keep that order even when temporary colours change.
 - Stop composited Three.js documents from stalling while panning past page
   edges. The compositor rebuilt its paint plan, and every span's batch lookup
   with it, whenever an image or gradient left the view or a batch emptied; on
@@ -126,8 +132,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   groups, including soft-mask contents and single knockout objects. A coarse
   run that spans several knockout objects draws with the object holding its
   first glyph. The page scheduler now handles any page count, in every
-  renderer. At the fit-all view this document now draws about 74,000 text
-  instances in about 540 batches.
+  renderer. At 1920×1080 with all pages in view, the native draw plan selects
+  77,104 text instances across 171 vector batches including fills and strokes.
+  Native WebGL also releases the previous document's text selection on load.
 - Show a pointer cursor over the options of the Reader toolbar's Layout
   dropdown, not only over its button. Browsers that support customizable
   selects (`appearance: base-select`) now draw the option list in the page,
@@ -147,8 +154,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   took about 2,200 draws and 120 ms of CPU per frame in Chrome on Windows. A
   page view now skips its frame and leaves the host scene when its page, its
   paint bounds and its coarse text all lie outside the view by more than 2
-  pixels. It keeps its pipeline, compositor and textures, and raster memory
-  planning still covers it. That Reader view now takes 8 draws and a median
+  pixels plus half the configured minimum stroke width. It keeps its pipeline,
+  compositor and textures, and raster memory planning still covers it.
+  That Reader view now takes 8 draws and a median
   4.2 ms of CPU per frame on Windows. As in the shared page batch, unmoved page
   views also reuse their transforms, and pages already outside the view are
   not taken out of the scene again. That cut the per-page work from 3.2 to
@@ -161,10 +169,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 - Stop stalling Three.js WebGL when the first page view with mixed fill and
   stroke batches appears. Each view linked a probe of the mixed shader
   synchronously. Layers drawn together, such as a document's page views, now
-  share one probe per WebGL context and shader source; with **Cache shaders**,
-  later documents reuse it too. Where `KHR_parallel_shader_compile` is
-  available, the probe runs without blocking. Ordinary draws continue until the
-  probe and Three's own compilation finish.
+  share one probe per WebGL context and shader source, even while the first
+  link is pending. With **Cache shaders**, later documents reuse it too.
+  Where `KHR_parallel_shader_compile` is available, the probe runs without
+  blocking. Ordinary draws continue until the probe and Three's own
+  compilation finish.
 - Show the pages of documents that need paint compositing in Three.js WebGPU
   page layouts. Depending on the camera distance, whole pages stayed blank:
   the default Reader view of the 1023-page ISO 32000-2 sponsored edition was
@@ -178,11 +187,13 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   them at every distance and tilt tested. WebGL computes that product on the
   CPU in float64 and keeps three.js's projection. Changes to the rectangle's
   depth writing, polygon offset or transparency now also reach WebGPU's cached
-  pipeline. Before, only WebGL applied them.
+  pipeline. Before, only WebGL applied them. A page keeps its depth material
+  across temporary switches to a textured page and disposes it once.
 - Check the Three.js mixed vector shader on each WebGL context that draws a
   layer, not only the first, and again after a lost context is restored. Each
   context is checked once, so a document shown in two renderers, such as a
-  main view and a minimap, does not recompile the check every frame.
+  main view and a minimap, does not recompile the check every frame. A context
+  lost during compilation can retry after restoration.
 
 ## [0.2.6] - 2026-12-17
 

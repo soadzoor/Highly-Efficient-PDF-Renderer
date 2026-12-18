@@ -27,7 +27,7 @@ export class ThreeVectorDrawPlan {
   private scheduler: VectorPageDrawScheduler | null;
   segments: Uint32Array | null;
   /** Public graphs that visit runs backwards keep their graph-neighbour batching. */
-  readonly spanOrdered: boolean;
+  spanOrdered: boolean;
   private readonly scene: VectorScene;
   private readonly independentPageRuns: Uint16Array | null;
   private unitsPerPixel: number | null = null;
@@ -159,6 +159,8 @@ export class ThreeVectorDrawPlan {
   private rebuildScheduler(): void {
     this.segments = sceneRequiresPaintCompositing(this.scene)
       ? scenePaintSpanSegments(this.scene, this.colorBatchingEnabled, this.blackDarkenSourceOverEnabled) : null;
+    this.spanOrdered = !this.segments || scenePaintGraphSpanOrdered(this.scene, false,
+      this.colorBatchingEnabled, this.blackDarkenSourceOverEnabled);
     this.all = this.spanOrder();
     this.scheduler = this.createScheduler();
     if (this.textLodData) this.scheduler?.includeTextLod(this.textLodData);

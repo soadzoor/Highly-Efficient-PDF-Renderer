@@ -565,7 +565,7 @@ export class ThreeVectorDrawRuns {
     mesh.userData.heprDrawRunIndices = ranges.map(range => range.index);
     mesh.userData.heprDrawRanges = ranges.map(({ first, count }) => ({ first, count }));
     mesh.userData.heprCanonicalOrigins = this.canonicalOrigins;
-    mesh.userData.heprScheduled = this.plan.version > 0;
+    mesh.userData.heprScheduled = this.plan.spanOrdered && this.plan.version > 0;
     mesh.userData.heprInstanceAttribute = this.attribute;
     mesh.frustumCulled = false;
     // The parent propagates its world matrix; see installBatchMatrixPropagation.

@@ -407,6 +407,11 @@ try {
     parallel.mixed.update(parallel.roots, asyncHost, camera);
     assert.equal(parallel.mixed.group.visible, false, "ordinary draws continue while the probe links");
     assert.equal(activeSources(parallel).length, 8);
+    const sibling = layers(sceneOf());
+    sibling.mixed.update(sibling.roots, asyncHost, camera);
+    assert.equal(parallelGl.links, 1, "two pages appearing together share the in-flight probe");
+    assert.equal(activeSources(sibling).length, 8);
+    sibling.dispose();
     parallelGl.complete = true;
     await new Promise(resolve => setTimeout(resolve, 40));
     assert.equal(compiles, 1, "Three's program compiles asynchronously once the probe links");
@@ -431,6 +436,27 @@ try {
     assert.equal(parallel.mixed.group.visible, true, "returning to the first context needs no new preparation");
     assert.equal(compiles, 1);
     parallel.dispose();
+  }
+
+  // A context loss during the poll must not disable batching for the
+  // lifetime of the document. The restored context gets a fresh probe.
+  {
+    const page = layers(sceneOf());
+    const gl = Object.assign(mockGl(), { getExtension: () => ({ COMPLETION_STATUS_KHR: 0x91b1 }) });
+    const status = gl.getProgramParameter;
+    gl.getProgramParameter = (program, key) => key === 0x91b1 ? false : status(program, key);
+    const host = { getContext: () => gl };
+    page.mixed.update(page.roots, host, camera);
+    gl.canvas.dispatchEvent(new Event("webglcontextlost"));
+    gl.isContextLost = () => true;
+    await page.mixed.preparing;
+    assert.equal(gl.live.size, 0);
+    gl.isContextLost = () => false;
+    gl.getExtension = () => null;
+    page.refresh(); page.mixed.update(page.roots, host, camera);
+    assert.equal(gl.links, 2);
+    assert(page.mixed.group.visible);
+    page.dispose();
   }
 
   const gpu = layers(sceneOf(), { materialBackend: "webgpu", webGpu });

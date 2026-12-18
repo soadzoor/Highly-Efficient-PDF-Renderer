@@ -469,8 +469,11 @@ export class ThreeMixedVectorLayer {
         this.ready = true;
         this.options.onPrepared?.();
       }, error => {
+        if (this.preparing === preparing) this.preparing = null;
         if (this.disposed) this.releaseProbes();
-        else this.fallback(error);
+        // A lost context cannot finish linking. Leave the layer eligible
+        // to probe again when the canvas has a new context lifetime.
+        else if (contextLifetimes.get(gl) === context && !gl.isContextLost?.()) this.fallback(error);
       });
     } else if (!this.ready && !this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");
@@ -612,6 +615,7 @@ interface HeldProbe { probes: Map<string, number>; key: string; }
  * share one link; a later document probes again unless its host retains probes.
  */
 const liveProbes = new WeakMap<object, Map<string, number>>();
+const pendingProbes = new WeakMap<object, Map<string, Promise<void>>>();
 const PROBE_POLL_MS = 10;
 
 /**
@@ -635,6 +639,11 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
     held.push({ probes, key });
   };
   if (retained?.has(key) || probes.has(key)) { hold(); return true; }
+  // Several pages can arrive in one frame, before the first link finishes.
+  // Each borrower holds the result independently once the probe succeeds.
+  const pending = pendingProbes.get(context) ?? new Map<string, Promise<void>>();
+  const shared = pending.get(key);
+  if (shared) return shared.then(() => { retained?.add(key); hold(); });
   const shaders: WebGLShader[] = [];
   let program: WebGLProgram | null = null;
   const release = () => {
@@ -670,10 +679,12 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
     try { verify(); } finally { release(); }
     return true;
   }
-  return new Promise<void>((resolve, reject) => {
+  const probe = new Promise<void>((resolve, reject) => {
     const poll = () => {
       try {
-        if (gl.isContextLost?.()) throw new Error("The WebGL context was lost while preparing mixed vector shaders.");
+        if (contextLifetimes.get(gl) !== context || gl.isContextLost?.()) {
+          throw new Error("The WebGL context was lost while preparing mixed vector shaders.");
+        }
         if (!gl.getProgramParameter(program!, parallel.COMPLETION_STATUS_KHR)) { setTimeout(poll, PROBE_POLL_MS); return; }
         verify();
         release();
@@ -684,5 +695,8 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
       }
     };
     poll();
-  });
+  }).finally(() => { pending.delete(key); });
+  pending.set(key, probe);
+  pendingProbes.set(context, pending);
+  return probe;
 }

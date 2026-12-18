@@ -275,6 +275,8 @@ try {
       ["batch4", "image4", "batch2", "other", "other", "other"],
       "clips and samplers do not split a batch; a monochrome image draws alone; fills and blend modes end it");
     const [first, second] = renderer.rasterTextureBatchSlots;
+    assert.equal(first.buffer.descriptor.size, 4 * 20 * 4, "four images need only four instance records");
+    assert.equal(second.data.byteLength, 2 * 20 * 4, "the CPU cache grows with the batch too");
     const upload = buffer => device.writes.filter(write => write.buffer === buffer);
     assert.deepEqual(upload(first.buffer).at(-1).values.slice(0, 40),
       [10,0,0,-10, 0,10,.5,-1, 0,0,1,1, 0,0,1,1, 0,0,0,0, 10,0,0,-10, 1,10,.5,-1, 0,0,1,1, 0,0,1,1, 1,1,0,0],
@@ -298,11 +300,19 @@ try {
     record();
     assert.notEqual(first.bindGroup, bindGroups[0], "a new texture rebinds its batch");
     assert.equal(upload(first.buffer).at(-1).values[3 * 20 + 16], 1, "and finds its slot");
+    images[4].uniforms[7] = 0;
+    assert.equal(record()[0].instances, 7);
+    const grown = renderer.rasterTextureBatchSlots[0];
+    assert(first.buffer.destroyed, "a growing batch releases the smaller buffer");
+    assert.equal(grown.buffer.descriptor.size, 8 * 20 * 4);
+    images[4].uniforms[7] = 3;
+    assert.equal(record()[0].instances, 4);
+    assert.equal(renderer.rasterTextureBatchSlots[0], grown, "a smaller batch reuses the grown slot");
     // A shape pass compiles the batch without paint opacity.
     assert.doesNotMatch(renderer.getPaintShapePipeline(batch).descriptor.fragment.module.code, /\* inData\.rasterOpacity/);
     assert.match(batch.descriptor.fragment.module.code, /\* inData\.rasterOpacity/);
     renderer.destroyRasterLayerResources();
-    assert(first.buffer.destroyed && second.buffer.destroyed, "scene replacement releases batch buffers");
+    assert(grown.buffer.destroyed && second.buffer.destroyed, "scene replacement releases batch buffers");
     assert.equal(renderer.rasterTextureBatchSlots.length, 0);
 
     const small = create();
@@ -328,6 +338,41 @@ try {
     } finally { console.warn = warn; }
     assert.equal(singles, 2, "without batching, images keep their own draws");
     assert.match(warnings[0], /texture batching unavailable/);
+
+    // WebGPU can return an invalid pipeline without throwing. Never submit
+    // that pipeline, even for one frame, while waiting for the error scope.
+    for (const error of [null, new Error("invalid batch pipeline")]) {
+      const { renderer, device } = create();
+      renderer.rasterLayerResources = images.slice(0, 2);
+      renderer.scene.drawRuns = [{ kind: "raster", first: 0, count: 1 }];
+      renderer.pageBackgroundResources = [];
+      let finish, scopes = 0, frames = 0;
+      device.pushErrorScope = type => { assert.equal(type, "validation"); scopes++; };
+      device.popErrorScope = () => new Promise(resolve => { finish = resolve; });
+      renderer.requestFrame = () => { frames++; };
+      const draw = () => {
+        const counts = [];
+        renderer.drawSourceOrderedContentIntoPass({ setPipeline() {}, setBindGroup() {},
+          draw(_vertices, count) { counts.push(count); } });
+        return counts;
+      };
+      assert.deepEqual(draw(), [1]);
+      assert.equal(scopes, 0, "a lone image does not need the optional pipeline");
+      renderer.scene.drawRuns[0].count = 2;
+      assert.deepEqual(draw(), [1, 1]);
+      assert.deepEqual(draw(), [1, 1]);
+      assert.equal(scopes, 1, "pending validation is shared between frames");
+      warnings.length = 0;
+      console.warn = message => warnings.push(message);
+      try {
+        finish(error);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(draw(), error ? [1, 1] : [2]);
+        assert.equal(scopes, 1);
+        assert.equal(frames, error ? 0 : 1);
+        assert.equal(warnings.length, error ? 1 : 0);
+      } finally { console.warn = warn; }
+    }
   }
 
   {

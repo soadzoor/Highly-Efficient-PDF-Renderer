@@ -1514,9 +1514,9 @@ fewer than sixteen textures per shader stage get correspondingly smaller
 batches, always leaving one for the clip store. Batches end at vector paints,
 blend modes, Multiply passes and compositor spans. Monochrome, compressed,
 tiled and repeated images draw on their own. `rasterTextureBatches`
-and `rasterTextureBatchInstances` count WebGPU batches as they do in WebGL. If
-the batch pipeline cannot be created, a warning is logged and the images keep
-their own draws.
+and `rasterTextureBatchInstances` count WebGPU batches as they do in WebGL.
+Native WebGPU draws images individually while it validates the batch
+pipeline. If validation fails, it logs a warning and keeps those draws.
 
 Both Three.js backends use the same texture batches for whole images that
 paint consecutively in the shared paint plan: up to fourteen textures and 512
@@ -1532,8 +1532,10 @@ an unchanged position update the batch's texture in place; layer visibility,
 residency, replanning and other replacements rebuild the batches on the next
 frame. `three.rasterDraws` counts image draws after batching,
 `three.rasterTextureBatchesCreated` counts batches built in a frame and
-`three.rasterTextureBatchRebuild` times their construction. If a batch shader
-cannot be prepared, a warning is logged and the original image draws remain.
+`three.rasterTextureBatchRebuild` times their construction. If batch
+construction fails, the layer logs a warning and restores the original
+image draws. This fallback covers material setup. Three.js can still report
+shader compilation errors later during rendering.
 
 In the Three.js WebGL integration, each fill, stroke and text layer reads its
 float geometry stores from one packed texture instead of up to eight separate
