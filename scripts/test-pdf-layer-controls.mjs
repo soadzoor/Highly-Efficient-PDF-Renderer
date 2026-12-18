@@ -342,6 +342,20 @@ try {
   assert.equal(radioCopies,1,"a source reset during transfer requires no further explicit radio mutation");
   assert.deepEqual(radioReplacement.getLayers().map(layer=>layer.visible),[true,true],"retrying replay restores defaults instead of retaining an obsolete nondefault choice");
   radioAdapter.dispose();
+  const zoomScene=createEmptyVectorScene();
+  zoomScene.optionalContent={groups:[{...group("detail","Detail",false),zoom:{min:3}}],
+    conditions:[{kind:"group",groupId:"detail"}],order:[],radioGroups:[]};
+  const zoomOriginal=pdfObject(zoomScene),zoomReplacement=pdfObject(zoomScene);
+  const zoomAdapter=createThreePdfLayerControls({container:new Element(),getPdfObject:()=>zoomOriginal,requestRender:()=>{}});
+  await zoomOriginal.visibility.setMagnification(4);
+  await zoomAdapter.prepareReplacement(zoomReplacement);
+  await zoomReplacement.visibility.setMagnification(1);
+  assert.equal(zoomReplacement.visibility.isVisible(0),false,"a backend change leaves automatic zoom active");
+  await zoomOriginal.setLayerVisibility("detail",false);
+  await zoomAdapter.prepareReplacement(zoomReplacement);
+  await zoomReplacement.visibility.setMagnification(4);
+  assert.equal(zoomReplacement.visibility.isVisible(0),false,"an explicit choice matching the default survives replacement");
+  zoomAdapter.dispose();
   for(const object of objects)object.visibility.dispose();
 } finally {hooks.deregister();}
 const main=await readFile(new URL("../src/main.ts",import.meta.url),"utf8");

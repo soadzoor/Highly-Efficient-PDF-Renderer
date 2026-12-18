@@ -1,3 +1,5 @@
+import { paintScene, type PaintOrdering } from "./paintOrdering";
+import { canvasMagnification } from "./readerGeometry";
 import { STROKE_AREA_COVERAGE_WGSL } from "./strokeAreaCoverageShaders";
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
 import { buildRasterRepeatInstances, type RasterRepeat } from "./rasterRepeat";
@@ -1524,6 +1526,14 @@ export class WebGpuPdfRenderer {
   private vectorLodStats: VectorStrokeLodStats | null = null;
 
   private frameListener: FrameListener | null = null;
+  private magnificationListener: ((scale: number) => void) | null = null;
+  setMagnificationListener(listener: ((scale: number) => void) | null): void {
+    this.magnificationListener = listener;
+  }
+
+  private notifyMagnification(zoom: number): void {
+    this.magnificationListener?.(canvasMagnification(this.canvas, zoom));
+  }
 
   private frameDrawCalls = 0;
   private interactionViewportProvider: (() => DOMRect | DOMRectReadOnly | null) | null = null;
@@ -1681,7 +1691,11 @@ export class WebGpuPdfRenderer {
 
   private markToken = 1;
 
-  private constructor(canvas: HTMLCanvasElement, device: any, context: any, presentationFormat: string) {
+  private readonly paintOrdering: PaintOrdering;
+
+  private constructor(canvas: HTMLCanvasElement, device: any, context: any, presentationFormat: string,
+    paintOrdering: PaintOrdering = "auto") {
+    this.paintOrdering = paintOrdering;
     this.canvas = canvas;
     this.gpuDevice = device;
     this.gpuContext = context;
@@ -2095,13 +2109,13 @@ export class WebGpuPdfRenderer {
     this.ensureSegmentIdBuffers(1);
   }
 
-  static async create(canvas: HTMLCanvasElement): Promise<WebGpuPdfRenderer> {
+  static async create(canvas: HTMLCanvasElement, options: { paintOrdering?: PaintOrdering } = {}): Promise<WebGpuPdfRenderer> {
     const { device, presentationFormat } = await this.prepareDevice();
     let context: any = null;
     try {
       context = canvas.getContext("webgpu");
       if (!context) throw new Error("Failed to acquire a WebGPU canvas context.");
-      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat);
+      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat, options.paintOrdering);
       await renderer.initializeRasterCompression();
       return renderer;
     } catch (error) {
@@ -2111,13 +2125,13 @@ export class WebGpuPdfRenderer {
   }
 
   /** Internal Three fallback: prepare the device, compiling native pipelines only on first use. */
-  static async createDeferred(canvas: HTMLCanvasElement): Promise<RendererApi> {
+  static async createDeferred(canvas: HTMLCanvasElement, options: { paintOrdering?: PaintOrdering } = {}): Promise<RendererApi> {
     const { device, presentationFormat } = await this.prepareDevice();
     let context: any = null;
     return deferRendererInitialization(canvas, this.prototype, () => {
       context = canvas.getContext("webgpu");
       if (!context) throw new Error("Failed to acquire a WebGPU canvas context.");
-      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat);
+      const renderer = new WebGpuPdfRenderer(canvas, device, context, presentationFormat, options.paintOrdering);
       // The first fallback frame uses bounded RGBA resources while the optional
       // encoder compiles; the ordinary native factory still awaits the encoder.
       void renderer.initializeRasterCompression(true).catch(error => {
@@ -3436,6 +3450,7 @@ export class WebGpuPdfRenderer {
     this.framePendingOnGpu = false;
 
     this.frameListener = null;
+    this.magnificationListener = null;
     this.destroyVectorMinifyResources();
     this.destroyDataResources();
     this.rasterLayerResources = [];
@@ -3711,6 +3726,7 @@ export class WebGpuPdfRenderer {
     profile?.setFrameContext({ cameraCenterX: this.cameraCenterX, cameraCenterY: this.cameraCenterY, zoom: this.zoom,
       viewportWidth: this.canvas.width, viewportHeight: this.canvas.height, unitsPerPixel: 1 / Math.max(this.zoom, 1e-6) });
     const isCameraAnimating = this.updateCameraWithDamping(timestamp);
+    this.notifyMagnification(this.zoom);
     this.updatePanReleaseVelocitySample(timestamp);
     this.updateRasterResolution();
     if (
@@ -4544,8 +4560,8 @@ export class WebGpuPdfRenderer {
       try {
         const colorBatchingEnabled = plan?.colorBatchingEnabled ?? false;
         const blackDarkenSourceOverEnabled = plan?.blackDarkenSourceOverEnabled ?? false;
-        const segments = scenePaintSpanSegments(this.scene!, colorBatchingEnabled, blackDarkenSourceOverEnabled);
-        this.paintCompositor.render(this.scene!, parentPass, this.paintViewportWidth, this.paintViewportHeight,
+        const segments = scenePaintSpanSegments(paintScene(this.scene!, this.paintOrdering), colorBatchingEnabled, blackDarkenSourceOverEnabled);
+        this.paintCompositor.render(paintScene(this.scene!, this.paintOrdering), parentPass, this.paintViewportWidth, this.paintViewportHeight,
           (spanRuns, target, shapeOnly) => {
             pass = shapeOnly ? new Proxy(target, { get: (object, key) => key === "setPipeline"
               ? (pipeline: any) => object.setPipeline(this.getPaintShapePipeline(pipeline))
@@ -5069,7 +5085,7 @@ export class WebGpuPdfRenderer {
     this.runLookup = buildCanonicalRunLookup(scene);
     this.orderedBatches = scene.drawRuns ? new VectorOrderedBatches(scene,
       this.vectorLodRuntime && this.vectorLodRuntime.levels.length > 1 ? this.vectorLodRuntime : null,
-      this.fillDrawData ?? undefined) : null;
+      this.fillDrawData ?? undefined, this.paintOrdering) : null;
     this.orderedRunCuller = this.orderedBatches?.createRunCuller() ?? null;
     if (this.orderedTextLod) this.orderedRunCuller?.includeTextLod(this.orderedTextLod.data);
     this.orderedBatches?.setColorCommutationEnabled(!this.primitiveColors?.has("stroke") &&

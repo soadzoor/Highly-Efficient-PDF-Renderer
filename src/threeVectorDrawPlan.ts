@@ -1,6 +1,7 @@
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
 import { scenePaintGraphSpanOrdered, scenePaintSpanSegments } from "./scenePaintGraph";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
+import { paintScene, type PaintOrdering } from "./paintOrdering";
 import { orderRunsBySpan, VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
 import { sceneStrokeRecords, strokeRecordsMatchSourceColors, type StrokeRecords } from "./strokeRecords";
 import type { TextLodBuildData } from "./textLodCore";
@@ -48,13 +49,14 @@ export class ThreeVectorDrawPlan {
   /** Material layers can wait for the first camera schedule before allocating batches. */
   readonly deferInitialBatches: boolean;
 
-  constructor(scene: VectorScene, independentPageRuns: Uint16Array | null = null, deferInitialBatches = false) {
-    this.scene = scene;
+  constructor(scene: VectorScene, independentPageRuns: Uint16Array | null = null, deferInitialBatches = false,
+    ordering: PaintOrdering = "auto") {
+    this.scene = paintScene(scene, ordering);
     this.independentPageRuns = independentPageRuns;
     this.deferInitialBatches = deferInitialBatches;
     const runs = scene.drawRuns ?? [];
-    this.segments = sceneRequiresPaintCompositing(scene) ? scenePaintSpanSegments(scene) : null;
-    this.spanOrdered = !this.segments || scenePaintGraphSpanOrdered(scene);
+    this.segments = sceneRequiresPaintCompositing(this.scene) ? scenePaintSpanSegments(this.scene) : null;
+    this.spanOrdered = !this.segments || scenePaintGraphSpanOrdered(this.scene);
     this.all = this.spanOrder();
     this.ordered = [...this.all];
     this.positionOfRun = new Int32Array(runs.length);

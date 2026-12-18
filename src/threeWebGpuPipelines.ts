@@ -82,32 +82,32 @@ function retainPipeline(cache: PipelineRetention, manager: RetainableManager, ra
 
 /**
  * Three may resolve compileAsync even if WebGPU rejected a pipeline. Verify
- * mixed draws before they replace ordinary paints, and only retain successful
+ * optional draws before they replace ordinary paints, and only retain successful
  * pipelines belonging to the stand-ins from this particular warm-up.
  */
-export function observeThreeWebGpuWarmup(renderer: object, meshes: readonly THREE.Object3D[], verifyMixed: boolean) {
+export function observeThreeWebGpuWarmup(renderer: object, meshes: readonly THREE.Object3D[], verifyPipelines: boolean) {
   const cache = retained.get(renderer);
-  if (!cache && !verifyMixed) return;
+  if (!cache && !verifyPipelines) return;
   const host = renderer as PipelineHost;
   const manager = host._pipelines, backend = host.backend;
   if (!manager || typeof manager.getForRender !== "function" || typeof backend?.get !== "function" ||
       !Object.isExtensible(manager) || Object.getOwnPropertyDescriptor(manager, "getForRender")?.writable === false) {
-    if (verifyMixed) throw new Error("The host cannot verify optional mixed vector pipelines.");
+    if (verifyPipelines) throw new Error("The host cannot verify optional PDF pipelines.");
     return;
   }
   const store = manager as RetainableManager;
   const canRetain = cache && backend.isWebGPUBackend === true && store.caches instanceof Map &&
     typeof store.get === "function" && typeof store.delete === "function";
-  if (!canRetain && !verifyMixed) return;
+  if (!canRetain && !verifyPipelines) return;
   const observer: PipelineObserver = { meshes: new Set(meshes), pipelines: new Set() };
   const release = observePipelines(manager, observer);
   return {
     release,
     complete() {
-      if (verifyMixed && !observer.pipelines.size) throw new Error("The host did not prepare a verifiable mixed vector pipeline.");
+      if (verifyPipelines && !observer.pipelines.size) throw new Error("The host did not prepare a verifiable PDF pipeline.");
       const save = canRetain && retained.get(renderer) === cache && !host._isDeviceLost &&
         host._pipelines === manager && host.backend === backend;
-      if (!save && !verifyMixed) return;
+      if (!save && !verifyPipelines) return;
       if (save && cache.manager !== store) {
         releaseOwners(cache);
         cache.manager = store;
@@ -115,7 +115,7 @@ export function observeThreeWebGpuWarmup(renderer: object, meshes: readonly THRE
       for (const pipeline of observer.pipelines) {
         const data = backend.get(pipeline);
         if (data.error || data.pipeline == null) {
-          if (verifyMixed) throw new Error("The mixed vector GPU pipeline did not compile successfully.");
+          if (verifyPipelines) throw new Error("The optional PDF pipeline did not compile successfully.");
         } else if (save) retainPipeline(cache, store, pipeline);
       }
     }

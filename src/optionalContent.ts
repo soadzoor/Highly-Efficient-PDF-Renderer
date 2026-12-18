@@ -10,7 +10,11 @@ export interface LayerVisibilitySummary {
   readonly indeterminate: boolean;
   readonly disabled: boolean;
 }
-export interface OptionalContentLayer extends OptionalContentGroup { readonly visible: boolean }
+export interface OptionalContentLayer extends OptionalContentGroup {
+  readonly visible: boolean;
+  /** Present on Zoom layers. Explicit choices survive backend changes until reset. */
+  readonly zoomOverridden?: boolean;
+}
 /** Runtime visibility of one compiled annotation appearance. */
 export interface AnnotationLayerVisibility { readonly annotationId: string; readonly visible: boolean }
 /** A detached visibility snapshot. Treat its condition bytes as read-only. */
@@ -52,6 +56,12 @@ export function validateSceneOptionalContent(value: unknown): asserts value is S
         typeof group.name !== "string" || typeof group.defaultVisible !== "boolean" ||
         typeof group.locked !== "boolean" || typeof group.usedInView !== "boolean" ||
         (group.annotationId !== undefined && (typeof group.annotationId !== "string" || !group.annotationId))) invalid("invalid or duplicate layer");
+    const zoom = group.zoom;
+    if (zoom !== undefined && (!record(zoom) || !group.usedInView || group.annotationId !== undefined ||
+        typeof zoom.min !== "number" || !Number.isFinite(zoom.min) || zoom.min < 0 ||
+        (zoom.max !== undefined && (typeof zoom.max !== "number" || !Number.isFinite(zoom.max) || zoom.max <= zoom.min)))) {
+      invalid("invalid layer zoom range");
+    }
     ids.add(group.id);
   }
   const conditions = value.conditions;
@@ -61,6 +71,8 @@ export function validateSceneOptionalContent(value: unknown): asserts value is S
     if (!record(condition)) invalid("invalid condition");
     if (condition.kind === "group") {
       if (typeof condition.groupId !== "string" || !ids.has(condition.groupId)) invalid("unknown condition layer");
+      if (condition.pageIndex !== undefined && (typeof condition.pageIndex !== "number" ||
+          !Number.isSafeInteger(condition.pageIndex) || condition.pageIndex < 0)) invalid("invalid condition page");
     } else if (condition.kind === "constant") {
       if (typeof condition.value !== "boolean") invalid("invalid constant condition");
     } else if (condition.kind === "not") {
@@ -128,7 +140,8 @@ export function validateSceneOptionalContentReferences(scene: VectorScene): void
   }
 }
 
-function evaluate(data: SceneOptionalContent | undefined, values: ReadonlyMap<string, boolean>): Uint8Array {
+function evaluate(data: SceneOptionalContent | undefined, values: ReadonlyMap<string, boolean>,
+  pageValues?: ReadonlyMap<number, boolean>): Uint8Array {
   if (!data) return new Uint8Array(0);
   const result = new Uint8Array(data.conditions.length);
   const visited = new Uint8Array(result.length);
@@ -145,7 +158,7 @@ function evaluate(data: SceneOptionalContent | undefined, values: ReadonlyMap<st
         if (!visited[child]) { indices.push(child); children.push(0); }
         continue;
       }
-      const visible = condition.kind === "group" ? values.get(condition.groupId) === true :
+      const visible = condition.kind === "group" ? pageValues?.get(index) ?? (values.get(condition.groupId) === true) :
         condition.kind === "constant" ? condition.value : condition.kind === "not" ? result[condition.operand] === 0 :
           condition.kind === "and" ? condition.operands.every(child => result[child] !== 0) :
             condition.operands.some(child => result[child] !== 0);
@@ -156,12 +169,14 @@ function evaluate(data: SceneOptionalContent | undefined, values: ReadonlyMap<st
   return result;
 }
 
-function snapshot(data: SceneOptionalContent | undefined, values: ReadonlyMap<string, boolean>, revision: number): OptionalContentSnapshot {
+function snapshot(data: SceneOptionalContent | undefined, values: ReadonlyMap<string, boolean>, revision: number,
+  pageValues?: ReadonlyMap<number, boolean>): OptionalContentSnapshot {
   return { revision, layers: (data?.groups ?? []).map(group => ({ id: group.id, visible: values.get(group.id) === true })),
-    conditions: evaluate(data, values) };
+    conditions: evaluate(data, values, pageValues) };
 }
 
-async function evaluateCooperatively(data: SceneOptionalContent, values: ReadonlyMap<string, boolean>, signal: AbortSignal): Promise<Uint8Array> {
+async function evaluateCooperatively(data: SceneOptionalContent, values: ReadonlyMap<string, boolean>, signal: AbortSignal,
+  pageValues?: ReadonlyMap<number, boolean>): Promise<Uint8Array> {
   const result = new Uint8Array(data.conditions.length), done = new Uint8Array(result.length);
   const indices: number[] = [], children: number[] = [], accumulated: boolean[] = [];
   let operations = 0, lastYield = performance.now();
@@ -172,7 +187,7 @@ async function evaluateCooperatively(data: SceneOptionalContent, values: Readonl
       signal.throwIfAborted();
       const depth = indices.length - 1, current = indices[depth], condition = data.conditions[current];
       let visible: boolean | undefined;
-      if (condition.kind === "group") visible = values.get(condition.groupId) === true;
+      if (condition.kind === "group") visible = pageValues?.get(current) ?? (values.get(condition.groupId) === true);
       else if (condition.kind === "constant") visible = condition.value;
       else {
         const operands = condition.kind === "not" ? [condition.operand] : condition.operands;
@@ -231,7 +246,11 @@ export function createDefaultOptionalContentSnapshot(scene: VectorScene): Option
 export function createAnnotationInteractionSnapshot(scene: VectorScene, applied: OptionalContentSnapshot): OptionalContentSnapshot {
   const values = new Map(applied.layers.map(layer => [layer.id, layer.visible]));
   for (const group of scene.optionalContent?.groups ?? []) if (isAnnotationLayer(group)) values.set(group.id, true);
-  return snapshot(scene.optionalContent, values, applied.revision);
+  const pageValues = new Map<number, boolean>();
+  scene.optionalContent?.conditions.forEach((condition, index) => {
+    if (condition.kind === "group" && condition.pageIndex !== undefined) pageValues.set(index, !!applied.conditions[index]);
+  });
+  return snapshot(scene.optionalContent, values, applied.revision, pageValues);
 }
 
 const annotationLayerIds = new WeakMap<SceneOptionalContent, ReadonlyMap<string, string>>();
@@ -280,6 +299,12 @@ export class OptionalContentController {
   /** Annotation id to its annotation layer id. */
   private annotationLayers: Map<string, string>;
   private annotationIds: ReadonlySet<string>;
+  private readonly zoomRules = new Map<string, { min: number; max: number; radios: number[];
+    uses: { condition: number; page: number; visible?: boolean }[] }>();
+  private manualZoom = new Set<string>();
+  private pendingManualZoom?: Set<string>;
+  private zoomDirty = false;
+  private lastMagnification?: number;
   private readonly savedVisibility = new Map<string, boolean>();
   private readonly listeners = new Set<OptionalContentListener>();
   private readonly options: OptionalContentControllerOptions;
@@ -293,6 +318,7 @@ export class OptionalContentController {
     this.current = createDefaultOptionalContentSnapshot(scene);
     this.data = scene.optionalContent;
     this.groups = new Map(this.data?.groups.filter(group => !isAnnotationLayer(group)).map(group => [group.id, group]));
+    this.indexZoomRules();
     this.annotationLayers = new Map([...getAnnotationLayerIds(this.data)].map(([layerId, annotationId]) => [annotationId, layerId]));
     this.annotationIds = new Set(scene.annotations?.map(annotation => annotation.id));
     this.requested = new Map(this.current.layers.map(layer => [layer.id, layer.visible]));
@@ -300,6 +326,49 @@ export class OptionalContentController {
     if (options.onChange) this.listeners.add(options.onChange);
   }
   get revision(): number { return this.current.revision; }
+  get hasZoomRules(): boolean { return this.zoomRules.size !== 0; }
+
+  private indexZoomRules(): void {
+    this.zoomRules.clear();
+    this.pendingManualZoom = undefined;
+    this.lastMagnification = undefined;
+    this.zoomDirty = false;
+    for (const group of this.groups.values()) if (group.zoom) {
+      this.zoomRules.set(group.id, { min: group.zoom.min, max: group.zoom.max ?? Infinity, uses: [], radios: [] });
+    }
+    if (!this.zoomRules.size) return;
+    this.data?.radioGroups.forEach((radio, index) => {
+      for (const id of radio) this.zoomRules.get(id)?.radios.push(index);
+    });
+    this.data?.conditions.forEach((condition, index) => {
+      if (condition.kind === "group") this.zoomRules.get(condition.groupId)?.uses.push({
+        condition: index, page: condition.pageIndex ?? 0 });
+    });
+    for (const rule of this.zoomRules.values()) if (!rule.uses.length) rule.uses.push({ condition: -1, page: 0 });
+  }
+
+  /** 1 is actual size. Only a threshold crossing needs a visibility transaction. */
+  setMagnification(scale: number | ((page: number) => number)): Promise<void> | undefined {
+    if (!this.hasZoomRules || this.disposed || scale === this.lastMagnification) return;
+    this.lastMagnification = typeof scale === "number" ? scale : undefined;
+    for (const [id, rule] of this.zoomRules) for (const use of rule.uses) {
+      const value = typeof scale === "number" ? scale : scale(use.page);
+      if (!(value > 0) || !Number.isFinite(value)) continue;
+      const visible = value >= rule.min && value < rule.max;
+      if (visible === use.visible) continue;
+      use.visible = visible;
+      // A pending reset may release an override before the next frame.
+      if (this.active || !this.manualZoom.has(id)) this.zoomDirty = true;
+    }
+    // Never abort an explicit edit or retained-page replay for a camera change.
+    if (this.zoomDirty && !this.active) return this.refreshZoom();
+  }
+
+  private refreshZoom(): Promise<void> {
+    this.zoomDirty = false;
+    return this.update(new Map(this.requested), {});
+  }
+
   /** Refresh a demand-loaded scene without losing choices or subscriptions when pages are evicted. */
   async replaceScene(scene: VectorScene): Promise<void> {
     this.assertLive();
@@ -308,6 +377,7 @@ export class OptionalContentController {
     const revision = this.current.revision;
     this.data = scene.optionalContent;
     this.groups = new Map(this.data?.groups.filter(group => !isAnnotationLayer(group)).map(group => [group.id, group]));
+    this.indexZoomRules();
     this.annotationLayers = new Map([...getAnnotationLayerIds(this.data)].map(([id, annotationId]) => [annotationId, id]));
     this.annotationIds = new Set(scene.annotations?.map(annotation => annotation.id));
     this.current = { ...createDefaultOptionalContentSnapshot(scene), revision };
@@ -317,7 +387,8 @@ export class OptionalContentController {
   }
   getLayers(): OptionalContentLayer[] {
     const values = new Map(this.current.layers.map(layer => [layer.id, layer.visible]));
-    return [...this.groups.values()].map(group => ({ ...group, visible: values.get(group.id)! }));
+    return [...this.groups.values()].map(group => ({ ...group, visible: values.get(group.id)!,
+      ...(group.zoom ? { zoom: { ...group.zoom }, zoomOverridden: this.manualZoom.has(group.id) } : {}) }));
   }
   getOrder(): readonly OptionalContentOrderNode[] { return cloneOrder(this.data?.order ?? []); }
   getSnapshot(): OptionalContentSnapshot { return cloneSnapshot(this.current); }
@@ -333,7 +404,7 @@ export class OptionalContentController {
     // Annotation visibility is the host's own state and survives a layer reset.
     const next = new Map(this.requested);
     for (const group of this.groups.values()) next.set(group.id, group.defaultVisible);
-    return this.update(next, options);
+    return this.update(next, options, false, new Set());
   }
   /** Annotations whose compiled appearance has its own runtime layer. */
   getAnnotationLayers(): AnnotationLayerVisibility[] {
@@ -381,7 +452,12 @@ export class OptionalContentController {
         next.set(id, false);
       }
     }
-    await this.update(next, options);
+    const manual = new Set(this.pendingManualZoom ?? this.manualZoom);
+    for (const id of explicit.keys()) if (this.zoomRules.has(id) && !this.groups.get(id)?.locked) manual.add(id);
+    for (const radio of this.data?.radioGroups ?? []) if (radio.some(id => explicit.get(id))) {
+      for (const id of radio) if (this.zoomRules.has(id)) manual.add(id);
+    }
+    await this.update(next, options, false, manual);
   }
   /** Toggle editable targets together, retaining existing mutually exclusive choices. */
   async setAllLayerVisibility(visible: boolean, layerIds?: readonly string[], options: OptionalContentUpdateOptions = {}): Promise<void> {
@@ -389,7 +465,9 @@ export class OptionalContentController {
     if (typeof visible !== "boolean") throw new TypeError("Layer visibility must be boolean.");
     const targets = this.editableTargets(layerIds);
     if (targets.size === 0) return;
-    await this.update(this.planBulkVisibility(this.requested, visible, targets), options);
+    const manual = new Set(this.pendingManualZoom ?? this.manualZoom);
+    for (const id of targets) if (this.zoomRules.has(id)) manual.add(id);
+    await this.update(this.planBulkVisibility(this.requested, visible, targets), options, false, manual);
   }
   /** Summarize applied state, treating mutually exclusive alternatives as a complete choice. */
   getAllLayerVisibility(layerIds?: readonly string[]): LayerVisibilitySummary {
@@ -445,25 +523,59 @@ export class OptionalContentController {
     }
     return next;
   }
-  private async update(next: Map<string, boolean>, options: OptionalContentUpdateOptions, force = false): Promise<void> {
+  private async update(next: Map<string, boolean>, options: OptionalContentUpdateOptions, force = false,
+    manual = this.pendingManualZoom ?? this.manualZoom): Promise<void> {
     this.assertLive(); options.signal?.throwIfAborted();
-    if (!force && !this.active && this.current.layers.every(layer => next.get(layer.id) === layer.visible)) return;
+    const pageValues = new Map<number, boolean>();
+    // Keep an existing manual or fixed radio choice. When two automatic
+    // ranges overlap, the first eligible layer wins on that page only.
+    const fixed = new Set<number>();
+    const selected = new Map<number, Map<number, string>>();
+    if (this.hasZoomRules) this.data?.radioGroups.forEach((radio, index) => {
+      if (radio.some(id => next.get(id) && (manual.has(id) || !this.zoomRules.has(id)))) fixed.add(index);
+    });
+    let pageChanged = false;
+    for (const [id, rule] of this.zoomRules) {
+      const automatic = !manual.has(id) && rule.uses.some(use => use.visible !== undefined);
+      let anyVisible = false;
+      for (const use of rule.uses) {
+        let visible = automatic ? use.visible ?? !!next.get(id) : !!next.get(id);
+        if (automatic && visible && rule.radios.length) {
+          let choices = selected.get(use.page);
+          if (!choices) selected.set(use.page, choices = new Map());
+          visible = rule.radios.every(index => !fixed.has(index) && (!choices.has(index) || choices.get(index) === id));
+          if (visible) for (const index of rule.radios) choices.set(index, id);
+        }
+        anyVisible ||= visible;
+        if (use.condition < 0) continue;
+        pageValues.set(use.condition, visible);
+        if (visible !== !!this.current.conditions[use.condition]) pageChanged = true;
+      }
+      // The layer panel summarizes the per-page membership graph.
+      if (automatic) next.set(id, anyVisible);
+    }
+    if (!force && !pageChanged && !this.active && this.current.layers.every(layer => next.get(layer.id) === layer.visible)) {
+      this.manualZoom = manual;
+      return;
+    }
     this.active?.abort(new DOMException("Layer update superseded.", "AbortError"));
     const controller = new AbortController(), generation = ++this.generation;
-    this.active = controller; this.requested = next;
+    this.active = controller; this.requested = next; this.pendingManualZoom = manual;
     const abort = (): void => controller.abort(options.signal?.reason);
     options.signal?.addEventListener("abort", abort, { once: true });
     try {
       const value = this.data && this.data.conditions.length > 8192
         ? { revision: this.current.revision + 1, layers: this.data.groups.map(group => ({ id: group.id, visible: next.get(group.id) === true })),
-          conditions: await evaluateCooperatively(this.data, next, controller.signal) }
-        : snapshot(this.data, next, this.current.revision + 1);
+          conditions: await evaluateCooperatively(this.data, next, controller.signal, pageValues) }
+        : snapshot(this.data, next, this.current.revision + 1, pageValues);
       const preparation = this.options.prepare?.(cloneSnapshot(value), { signal: controller.signal,
         onProgress: percentage => { if (this.active === controller && !controller.signal.aborted) this.reportProgress(percentage); } });
       const commit = preparation ? await waitForLoad(preparation, controller.signal) : undefined;
       controller.signal.throwIfAborted();
       if (this.disposed || generation !== this.generation) throw new DOMException("Layer update superseded.", "AbortError");
       commit?.();
+      this.manualZoom = manual;
+      this.pendingManualZoom = undefined;
       this.current = value;
       this.active = null;
       for (const listener of this.listeners) {
@@ -473,8 +585,10 @@ export class OptionalContentController {
       options.signal?.removeEventListener("abort", abort);
       if (generation === this.generation) {
         this.active = null;
+        this.pendingManualZoom = undefined;
         this.requested = new Map(this.current.layers.map(layer => [layer.id, layer.visible]));
         this.reportProgress(null);
+        if (this.zoomDirty && !this.disposed) await this.refreshZoom();
       }
     }
   }

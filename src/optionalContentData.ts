@@ -10,6 +10,8 @@ export interface OptionalContentGroup {
   readonly locked: boolean;
   /** False when the PDF's default View configuration does not select this group's intent. */
   readonly usedInView: boolean;
+  /** Automatic View recommendation, in PDF magnification units. The upper endpoint is exclusive. */
+  readonly zoom?: { readonly min: number; readonly max?: number };
   /**
    * Set on a HEPR annotation layer: the `SceneAnnotation.id` whose compiled
    * appearance this group shows or hides. It is not a PDF layer, so layer
@@ -21,7 +23,7 @@ export interface OptionalContentGroup {
 
 /** Acyclic condition graph. Operands address entries in SceneOptionalContent.conditions. */
 export type OptionalContentCondition =
-  | { readonly kind: "group"; readonly groupId: string }
+  | { readonly kind: "group"; readonly groupId: string; readonly pageIndex?: number }
   | { readonly kind: "and" | "or"; readonly operands: readonly number[] }
   | { readonly kind: "not"; readonly operand: number }
   | { readonly kind: "constant"; readonly value: boolean };

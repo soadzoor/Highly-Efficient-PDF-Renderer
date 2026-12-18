@@ -414,8 +414,7 @@ const failureCases = [
 ];
 
 // The ISO 32000-2 sponsored edition hides one layer by /D /OFF and adds a
-// /Zoom View application for it. Viewer-context categories are ignored, as in
-// pdfium; a /View category in the same application still applies.
+// /Zoom View application for it. Preserve the thresholds for the viewer.
 await withRegistry(optionalContentPdf({
   groups: [
     { number: 11, body: "<< /Type /OCG /Name ( ) /Usage << /Zoom << /min 3.0 /max 6.0 >> /Print << /PrintState /OFF >> >> >>" },
@@ -432,13 +431,28 @@ await withRegistry(optionalContentPdf({
 }), {}, async ({ registry, emitted }) => {
   assert.deepEqual(registry.listGroups().map(group => [group.name, group.defaultVisible]),
     [[" ", false], ["Zoomed", true], ["Viewed", false]],
-    "ignored categories keep the configured state; View usage still applies");
+    "without a viewer, keep the configured state and apply View usage");
+  assert.deepEqual((await registry.sceneData()).groups.map(group => group.zoom),
+    [{ min: 3, max: 6 }, { min: 0, max: 0.5 }, undefined]);
   const ignored = emitted.filter(diagnostic =>
     diagnostic.code === NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory);
   assert.deepEqual(ignored.map(diagnostic => [diagnostic.severity, diagnostic.details.category, diagnostic.details.groupCount]),
-    [["warning", "Zoom", 2], ["warning", "Language", 1]], "each ignored category is diagnosed once");
+    [["warning", "Language", 1]], "only the unsupported category is diagnosed");
   assert.equal(registry.getDiagnostics().filter(diagnostic =>
-    diagnostic.code === NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory).length, 2);
+    diagnostic.code === NATIVE_OPTIONAL_CONTENT_DIAGNOSTIC_CODES.IgnoredUsageCategory).length, 1);
+});
+
+await withRegistry(optionalContentPdf({
+  groups: [
+    { number: 11, body: "<< /Type /OCG /Name (Bad) /Usage << /Zoom << /min 7 /max 6 >> >> >>" },
+    { number: 12, body: "<< /Type /OCG /Name (Veto) /Usage << /Zoom << /min 3 >> /View << /ViewState /OFF >> >> >>" },
+    { number: 13, body: "<< /Type /OCG /Name (Empty) /Usage << /Zoom << >> >> >>" }
+  ],
+  defaultConfiguration: "<< /AS [<< /Event /View /Category [/Zoom /View] /OCGs [11 0 R 12 0 R 13 0 R] >>] >>"
+}), {}, async ({ registry, emitted }) => {
+  assert.deepEqual((await registry.sceneData()).groups.map(group => [group.defaultVisible, group.zoom]),
+    [[true, undefined], [false, undefined], [true, undefined]], "malformed Zoom does not prevent opening and View OFF vetoes Zoom");
+  assert.equal(emitted.filter(item => item.code === "optional-content.invalid-zoom").length, 2);
 });
 
 // A real merged PDF lists only the final-notes layer in /OCGs, while its

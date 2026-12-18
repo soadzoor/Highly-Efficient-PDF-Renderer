@@ -307,7 +307,8 @@ function editorWheelBridge(env) {
 try {
   const { createReaderViewport } = await import("../src/readerViewport.ts");
   const { createEditorToolbarInset } = await import("../src/editorToolbarInset.ts");
-  const { READER_ACTUAL_SIZE_ZOOM, readerContentMetrics, readerViewFromScroll } = await import("../src/readerGeometry.ts");
+  const readerGeometry = await import("../src/readerGeometry.ts");
+  const { READER_ACTUAL_SIZE_ZOOM, readerContentMetrics, readerViewFromScroll } = readerGeometry;
   const { createViewerLinkNavigation, resolveAnnotationView } = await import("../src/viewerLinkNavigation.ts");
   const { createAnnotationInteractionController } = await import("../src/annotationInteraction.ts");
   for (const [filename, settingsId] of [["index.html", "hud"], ["three-example.html", "panel"]]) {
@@ -621,11 +622,19 @@ try {
     const env = environment(), reader = createReaderViewport(env.options), doc = env.document;
     const scroller = doc.querySelector(".reader-scroll"), sidebar = doc.querySelector(".reader-thumbnails");
     const button = action => doc.querySelector(`[data-reader="${action}"]`);
-    reader.setDocument({ identity: "navigation", pageRects: pageRects(4) });
+    const book = { identity: "navigation", pageRects: pageRects(4) };
+    reader.setDocument(book);
     assert.equal(env.requests.length, 0, "inactive layouts leave thumbnail rendering dormant");
     reader.setLayout("reader");
     let view = reader.getView();
-    close(view.zoom, (700 - 48) / 600, "first page starts at fit width");
+    close(view.zoom, (scroller.clientHeight - 48) / 800, "multipage documents start with the whole first page visible");
+    assert.equal(button("fit-page").getAttribute("aria-pressed"), "true");
+    assert.equal(button("fit-width").getAttribute("aria-pressed"), "false");
+    const threeSource = await readFile(new URL("../src/three-example.ts", import.meta.url), "utf8");
+    const initialView = vm.runInNewContext(`(${sourceFunction(threeSource, "getInitialReaderView")})`, {
+      ...readerGeometry, canvasElement: scroller, getReaderPageRects: object => object.pageRects
+    });
+    close(initialView(book).zoom, view.zoom, "Three.js prepares shaders at the same fit as the shared Reader");
     close(view.height / 2 - (0 - view.centerY) * view.zoom, 24, "first page starts at its top with the reader margin");
     assert.equal(doc.querySelector(".reader-page-number").value, "1");
     const beforeScroll = view;
@@ -665,6 +674,11 @@ try {
     assert.deepEqual(reader.getView(), replacementView, "canvas replacement removes old interaction handlers");
     env.canvas.emit("wheel", { ctrlKey: true, deltaY: -100, clientX: 300, clientY: 300 });
     assert(reader.getView().zoom > replacementView.zoom, "replacement canvas receives zoom controls");
+    button("fit-width").emit("click");
+    reader.setDocument(book);
+    assert.equal(reader.snapshot().fit, "width", "refreshing the open document keeps the chosen fit");
+    reader.setDocument({ ...book, identity: "another-book" });
+    assert.equal(reader.snapshot().fit, "page", "opening another multipage document restores Fit Page");
     reader.dispose();
   }
   {
@@ -1170,6 +1184,7 @@ try {
   {
     const env = environment(), reader = createReaderViewport(env.options), doc = env.document;
     reader.setDocument({ identity: "one-page", pageRects: pageRects(1, 400) }); reader.setLayout("reader");
+    assert.equal(reader.snapshot().fit, "width", "single-page Reader keeps its existing default");
     assert.equal(doc.querySelector('[data-reader="previous"]').disabled, true);
     assert.equal(doc.querySelector('[data-reader="next"]').disabled, true);
     const scroller = doc.querySelector(".reader-scroll");
@@ -1180,7 +1195,9 @@ try {
     const env = environment(), reader = createReaderViewport(env.options), doc = env.document;
     reader.setDocument({ identity: "mixed-page-heights", pageRects: Float32Array.of(
       -300,-800,300,0, -300,-916,300,-816, -300,-1732,300,-932) });
-    reader.setLayout("reader"); reader.goToPage(1);
+    reader.setLayout("reader");
+    doc.querySelector('[data-reader="fit-width"]').emit("click");
+    reader.goToPage(1);
     const scroller = doc.querySelector(".reader-scroll"); scroller.emit("scroll"); env.flushFrames();
     assert.equal(doc.querySelector(".reader-page-number").value, "2", "fit-width navigation keeps a short target page active after its scroll frame");
     const rows = doc.querySelector(".reader-thumbnails").children;

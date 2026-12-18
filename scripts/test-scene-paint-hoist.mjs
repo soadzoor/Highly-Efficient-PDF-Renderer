@@ -13,6 +13,7 @@ try {
   const { buildCanonicalRunLookup, submitPaintSpan } = await import("../src/scenePaintSpanDraws.ts");
   const { VectorOrderedBatches } = await import("../src/vectorOrderedBatches.ts");
   const { ThreeVectorDrawPlan } = await import("../src/threeVectorDrawPlan.ts");
+  const { paintScene } = await import("../src/paintOrdering.ts");
 
   // Four 100-unit pages in a row, 50 units apart. Each paint is a unit box
   // well inside its page, apart from the others; fills and strokes alternate,
@@ -84,6 +85,23 @@ try {
     "paints on pages no composite reaches join the first span; paints after a composite on their page stay after it");
   assert.equal(normalizeScenePaintGraph(scene), roots, "the moved graph is cached like any other");
 
+  // Two viewers of the same source can request different policies without
+  // changing their common geometry or invalidating each other's cached spans.
+  const strict = paintScene(scene, "strict");
+  assert.equal(paintScene(scene, "strict"), strict);
+  assert.equal(strict.endpoints, scene.endpoints);
+  assert.deepEqual(shape(normalizeScenePaintGraph(strict)), shape(scene.paintGraph.roots));
+  const strictPlan = new VectorOrderedBatches(scene, null, undefined, "strict");
+  const strictThree = new ThreeVectorDrawPlan(scene, null, false, "strict");
+  strictPlan.update(scene.drawRuns, 32);
+  strictThree.update(32);
+  assert.deepEqual(strictPlan.segments, scenePaintSpanSegments(strict));
+  assert.deepEqual(strictThree.segments, strictPlan.segments);
+  assert(!strictPlan.paintOrderApproximated && !strictThree.paintOrderApproximated);
+  assert.equal(strictPlan.update(scene.drawRuns, 31), false, "same coverage bucket reuses the strict plan");
+  assert.equal(normalizeScenePaintGraph(scene), roots);
+  assert.throws(() => paintScene(scene, "unknown"), /paintOrdering/);
+
   const segments = scenePaintSpanSegments(scene);
   const span = nodes => new Set(nodes.map(node => segments[node.runIndex]));
   assert.deepEqual([...span([...parts.p0, ...parts.p1a, ...parts.p3])], [segments[parts.p0[0].runIndex]],
@@ -98,6 +116,9 @@ try {
   // The native plan takes paints in span order, so its batches stay in span
   // order and one batched submission draws pages 0 and 3 together.
   const plan = new VectorOrderedBatches(scene, null);
+  plan.update(scene.drawRuns, 32);
+  assert(plan.paintOrderApproximated);
+  assert.notDeepEqual(strictPlan.segments, plan.segments);
   plan.update(scene.drawRuns, 0.01);
   assert.equal(plan.spanOrdered, true, "batches stay in span order");
   const lookup = buildCanonicalRunLookup(scene);

@@ -277,6 +277,21 @@ try {
     pdf.clearPrimitiveOverrides();
     let freed=0;table.matrices.addEventListener('dispose',()=>freed++);pdf.dispose();
     assert.equal(freed,1);assert.equal(disposals,1);
+    const strict=await createThreePdfObject({scene:source,sourceKind:'hep',sourceLabel:'strict pages'},
+      {rendererType:backend,paintOrdering:'strict',vectorLod:'off',textLod:'off',threeColorCompositing:'display'},
+      undefined,undefined,()=>native);
+    const sheets=await strict.getPages();
+    sheets[1].position.copy(sheets[0].position);
+    strict.setPageOverlapMode('fast');
+    strict.updateMatrixWorld(true);
+    strict.prepareFrameForThreeRenderer(host,camera);
+    assert.equal(strict.getPageBatchingStats().reason,'overlapping-page-paints','strict keeps coplanar pages separate even in fast mode');
+    assert(!strict.isPaintOrderApproximated());
+    sheets[1].position.z=15;
+    strict.updateMatrixWorld(true);
+    strict.prepareFrameForThreeRenderer(host,camera);
+    assert.equal(strict.getPageBatchingStats().mode,'pages-batched','strict still batches depth-separated pages');
+    strict.dispose();
     assert.deepEqual(source,canonical);
     console.log(`${backend}: Reader frame reuse, independent transforms, 12 pages in four draws, shader generation, picking, visibility and overlap fallback passed.`);
   }

@@ -142,10 +142,10 @@ export class VectorDrawRunCuller {
   }
 
   /** Expand geometry for screen-space coverage before intersecting its vector clip. */
-  getBounds(index: number, padding: number, output: number[]): void {
+  getBounds(index: number, padding: number, output: number[], clipPadding = 0): void {
     this.getUnclippedBounds(index, padding, output);
     const clipIndex = this.scene.drawRuns![index].clipIndex;
-    if (clipIndex !== undefined) intersect(output, this.clipBounds[clipIndex]);
+    if (clipIndex !== undefined) intersect(output, this.clipBounds[clipIndex], clipPadding);
   }
 
   select(view: Readonly<Bounds> | null, unitsPerPixel: number, extraMargin = 0): readonly VectorDrawRun[] {
@@ -256,7 +256,7 @@ export function vectorViewBounds(width: number, height: number, x: number, y: nu
   return { minX: x - halfWidth, minY: y - halfHeight, maxX: x + halfWidth, maxY: y + halfHeight };
 }
 
-function intersect(bounds: number[], clip: number[]): void {
-  bounds[0] = Math.max(bounds[0], clip[0]); bounds[1] = Math.max(bounds[1], clip[1]);
-  bounds[2] = Math.min(bounds[2], clip[2]); bounds[3] = Math.min(bounds[3], clip[3]);
+function intersect(bounds: number[], clip: number[], padding = 0): void {
+  bounds[0] = Math.max(bounds[0], clip[0] - padding); bounds[1] = Math.max(bounds[1], clip[1] - padding);
+  bounds[2] = Math.min(bounds[2], clip[2] + padding); bounds[3] = Math.min(bounds[3], clip[3] + padding);
 }

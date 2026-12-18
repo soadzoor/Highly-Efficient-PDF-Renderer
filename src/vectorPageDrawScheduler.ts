@@ -1,4 +1,5 @@
 import type { VectorScene } from "./pdfVectorExtractor";
+import { strictPaintOrdering } from "./paintOrdering";
 import type { TextLodBuildData } from "./textGreekLod";
 import { VectorDrawRunCuller } from "./vectorDrawRunCulling";
 import type { StrokeRecords } from "./strokeRecords";
@@ -59,6 +60,7 @@ export class VectorPageDrawScheduler {
   private readonly segments: Uint32Array | null;
   private readonly independentPages: boolean;
   private readonly paddingLimit: number;
+  private readonly strict: boolean;
   private previousPaintCount = -1;
   private scheduleDirty = true;
   private padding = NaN;
@@ -105,6 +107,7 @@ export class VectorPageDrawScheduler {
     this.allPaints = runs.length >= FULL_SCHEDULE_MIN_RUNS
       ? [...orderRunsBySpan(Array.from({ length: runs.length }, (_, index) => index), segments)] : null;
     this.paddingLimit = paintOrderMarginLimit(scene);
+    this.strict = strictPaintOrdering(scene);
     const box = [0, 0, 0, 0];
     const pageTree = independentPageRuns ? null : new PageTree(scene.pageRects, identityPages(pages));
     runs.forEach((run, index) => {
@@ -168,7 +171,11 @@ export class VectorPageDrawScheduler {
       // retain an extra half pixel instead of expanding them by stroke AA.
       // This changes dependency tests only, never rendered geometry or AA.
       const coveragePadding = Math.max(0.001, padding * (kind === 0 ? 0.5 : kind < 3 ? 0.125 : 1));
-      this.bounds.getBounds(run, coveragePadding, box);
+      // Strokes, fills and text sample clips at the pixel centre even when
+      // their geometry is antialiased. Images use a 4x4 grid within the
+      // pixel. Gradients retain the conservative fallback margin.
+      const clipPadding = !this.strict || kind < 3 ? 0 : kind === 3 ? padding * 0.125 : coveragePadding;
+      this.bounds.getBounds(run, coveragePadding, box, clipPadding);
       if (box.some(Number.isNaN)) box.splice(0, 4, -Infinity, -Infinity, Infinity, Infinity);
       this.paintBounds.set(box, run * 4);
       if (box[0] > box[2] || box[1] > box[3]) continue;
@@ -480,6 +487,9 @@ export class PageTree {
  * below it only lets paints commute that a fraction of a pixel separates.
  */
 export function paintOrderMarginLimit(scene: VectorScene): number {
+  // The graph is shared across scales. Without a finite upper bound it
+  // cannot move a root past a composite safely at every possible zoom.
+  if (strictPaintOrdering(scene)) return Infinity;
   const rects = scene.pageRects ?? [], pages = rects.length / 4;
   let longestPage = 0;
   for (let page = 0; page < pages; page++) {

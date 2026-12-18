@@ -1,3 +1,4 @@
+import { isCurrentWebGlContext, linkThreeRawProgram, webGlContextLifetime } from "./threeRawProgram";
 import * as THREE from "three";
 import type { ThreeMaterialFillLayer } from "./threeMaterialFillLayer";
 import type { ThreeMaterialStrokeLayer } from "./threeMaterialStrokeLayer";
@@ -473,7 +474,7 @@ export class ThreeMixedVectorLayer {
         if (this.disposed) this.releaseProbes();
         // A lost context cannot finish linking. Leave the layer eligible
         // to probe again when the canvas has a new context lifetime.
-        else if (contextLifetimes.get(gl) === context && !gl.isContextLost?.()) this.fallback(error);
+        else if (isCurrentWebGlContext(gl, context)) this.fallback(error);
       });
     } else if (!this.ready && !this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");
@@ -594,19 +595,6 @@ function ancestorGroupOrder(object: THREE.Object3D): number {
   return 0;
 }
 
-const contextLifetimes = new WeakMap<WebGL2RenderingContext, object>();
-
-/** A restored canvas can return the same context object with new capabilities. */
-function webGlContextLifetime(gl: WebGL2RenderingContext): object {
-  let lifetime = contextLifetimes.get(gl);
-  if (!lifetime) {
-    lifetime = {};
-    contextLifetimes.set(gl, lifetime);
-    gl.canvas?.addEventListener?.("webglcontextlost", () => contextLifetimes.delete(gl), { once: true });
-  }
-  return lifetime;
-}
-
 interface HeldProbe { probes: Map<string, number>; key: string; }
 
 /**
@@ -616,7 +604,6 @@ interface HeldProbe { probes: Map<string, number>; key: string; }
  */
 const liveProbes = new WeakMap<object, Map<string, number>>();
 const pendingProbes = new WeakMap<object, Map<string, Promise<void>>>();
-const PROBE_POLL_MS = 10;
 
 /**
  * Link an optional raw program before replacing any ordinary source mesh.
@@ -644,58 +631,9 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
   const pending = pendingProbes.get(context) ?? new Map<string, Promise<void>>();
   const shared = pending.get(key);
   if (shared) return shared.then(() => { retained?.add(key); hold(); });
-  const shaders: WebGLShader[] = [];
-  let program: WebGLProgram | null = null;
-  const release = () => {
-    if (program) gl.deleteProgram(program);
-    for (const shader of shaders) gl.deleteShader(shader);
-  };
-  const verify = () => {
-    for (const shader of shaders) {
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "Mixed vector shader compilation failed.");
-    }
-    if (!gl.getProgramParameter(program!, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program!) ?? "Mixed vector shader linking failed.");
-    retained?.add(key);
-    hold();
-  };
-  try {
-    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
-      const shader = gl.createShader(kind);
-      if (!shader) throw new Error("Unable to create optional mixed vector shader.");
-      shaders.push(shader);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-    }
-    program = gl.createProgram();
-    if (!program) throw new Error("Unable to create optional mixed vector program.");
-    for (const shader of shaders) gl.attachShader(program, shader);
-    gl.linkProgram(program);
-  } catch (error) {
-    release();
-    throw error;
-  }
-  const parallel = gl.getExtension?.("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null | undefined;
-  if (!parallel) {
-    try { verify(); } finally { release(); }
-    return true;
-  }
-  const probe = new Promise<void>((resolve, reject) => {
-    const poll = () => {
-      try {
-        if (contextLifetimes.get(gl) !== context || gl.isContextLost?.()) {
-          throw new Error("The WebGL context was lost while preparing mixed vector shaders.");
-        }
-        if (!gl.getProgramParameter(program!, parallel.COMPLETION_STATUS_KHR)) { setTimeout(poll, PROBE_POLL_MS); return; }
-        verify();
-        release();
-        resolve();
-      } catch (error) {
-        release();
-        reject(error);
-      }
-    };
-    poll();
-  }).finally(() => { pending.delete(key); });
+  const link = linkThreeRawProgram(gl, context, vertex, fragment);
+  if (link === true) { retained?.add(key); hold(); return true; }
+  const probe = link.then(() => { retained?.add(key); hold(); }).finally(() => { pending.delete(key); });
   pending.set(key, probe);
   pendingProbes.set(context, pending);
   return probe;

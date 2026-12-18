@@ -208,6 +208,90 @@ try {
     { checked: false, indeterminate: false, disabled: false });
   threeBulk.dispose();
 
+  const zoomPage = structuredClone(scene);
+  zoomPage.optionalContent.groups[1].zoom = { min: 3, max: 6 };
+  zoomPage.optionalContent.radioGroups = [];
+  const zoomScene = composeVectorScenesInGrid([zoomPage, zoomPage], 2);
+  const zoomLoaded = await loadSceneFromHep(await (await buildHep(zoomScene,
+    { compression: "store", encodeRasterImages: false })).arrayBuffer());
+  const zoom = new OptionalContentController(zoomLoaded);
+  assert.deepEqual(zoom.getLayers()[1].zoom, { min: 3, max: 6 });
+  zoom.getLayers()[1].zoom.min = 0;
+  assert.equal(zoomLoaded.optionalContent.groups[1].zoom.min, 3, "layer records detach nested ranges");
+  for (const [scale, visible, revision] of [[2.99, false, 0], [3, true, 1], [5.99, true, 1], [6, false, 2]]) {
+    await zoom.setMagnification(scale);
+    assert.equal(zoom.isVisible(1), visible);
+    assert.equal(zoom.revision, revision);
+  }
+  await zoom.setMagnification(page => page === 0 ? 1 : 4);
+  assert.deepEqual([zoom.isVisible(1), zoom.isVisible(6)], [false, true], "page magnification is independent");
+  await zoom.setMagnification(page => page === 0 ? 4 : 1);
+  assert.deepEqual([zoom.isVisible(1), zoom.isVisible(6)], [true, false], "same summary, different conditions");
+  await zoom.setLayerVisibility("b", false);
+  await zoom.setMagnification(4);
+  assert(!zoom.isVisible(1) && !zoom.isVisible(6), "manual choices win");
+  await zoom.resetLayerVisibility();
+  assert(zoom.isVisible(1) && zoom.isVisible(6), "reset re-evaluates at the current scale");
+  zoom.dispose();
+
+  let releaseReset;
+  const delayed = new OptionalContentController(zoomLoaded, { prepare: async () => {
+    if (!releaseReset) await new Promise(resolve => { releaseReset = resolve; });
+  } });
+  await delayed.setLayerVisibility("b", false);
+  await delayed.setMagnification(4);
+  const reset = delayed.resetLayerVisibility();
+  delayed.setMagnification(6);
+  releaseReset();
+  await reset;
+  assert.equal(delayed.isVisible(1), false, "a pending reset applies the latest magnification");
+  delayed.dispose();
+
+  const radioPage = structuredClone(zoomPage);
+  radioPage.optionalContent.groups[0].zoom = { min: 1, max: 4 };
+  radioPage.optionalContent.radioGroups = [["a", "b"]];
+  const radioZoom = new OptionalContentController(composeVectorScenesInGrid([radioPage, radioPage], 2));
+  await radioZoom.setMagnification(page => page === 0 ? 3 : 5);
+  assert.deepEqual([0, 1, 5, 6].map(index => radioZoom.isVisible(index)), [true, false, false, true],
+    "overlapping Zoom ranges respect radio alternatives per page");
+  await radioZoom.setLayerVisibility("b", true);
+  await radioZoom.setMagnification(1);
+  assert.deepEqual([0, 1, 5, 6].map(index => radioZoom.isVisible(index)), [false, true, false, true]);
+  radioZoom.dispose();
+
+  const { WebGlPdfRenderer } = await import("../src/webGlPdfRenderer.ts");
+  const { WebGpuPdfRenderer } = await import("../src/webGpuPdfRenderer.ts");
+  let activeScene = zoomLoaded;
+  let renderer = Object.assign(Object.create(WebGlPdfRenderer.prototype), {
+    canvas: { width: 1024, clientWidth: 512 }, setOptionalContentVisibility(value) { this.applied = value; }
+  });
+  const nativeLayers = createLayerVisibilityController({ getScene: () => activeScene, getRenderer: () => renderer });
+  await nativeLayers.sceneChanged();
+  renderer.notifyMagnification(8);
+  await new Promise(setImmediate);
+  assert.equal(renderer.applied.conditions[1], 1, "WebGL uses CSS pixels at 300%");
+  const previous = renderer;
+  renderer = Object.assign(Object.create(WebGpuPdfRenderer.prototype), {
+    canvas: previous.canvas, setOptionalContentVisibility: previous.setOptionalContentVisibility
+  });
+  nativeLayers.rendererChanged();
+  assert.equal(previous.magnificationListener, null);
+  renderer.notifyMagnification(16);
+  await new Promise(setImmediate);
+  assert.equal(renderer.applied.conditions[1], 0, "WebGPU excludes 600%");
+  await nativeLayers.setLayerVisibility("b", false);
+  activeScene = zoomScene;
+  await nativeLayers.sceneChanged(true);
+  await nativeLayers.setMagnification(4);
+  assert.equal(renderer.applied.conditions[1], 0, "reloading pages keeps a manual override");
+  await nativeLayers.resetLayerVisibility();
+  assert.equal(renderer.applied.conditions[1], 1);
+  nativeLayers.dispose();
+  assert.equal(renderer.magnificationListener, null);
+
+  zoomPage.optionalContent.groups[1].zoom.max = 2;
+  assert.throws(() => validateSceneOptionalContentReferences(zoomPage), /zoom range/);
+
   for (const compression of ["store", "deflate"]) {
     const blob = await buildHep(scene, { compression, encodeRasterImages: false });
     const bytes = await blob.arrayBuffer();
@@ -273,5 +357,5 @@ try {
   const invalidMesh = { ...meshScene, gradientMeshIndices: new Uint32Array([0, 1, 99]) };
   await assert.rejects(buildHep(invalidMesh, { compression: "store" }), /unknown vertex/);
   controller.dispose();
-  console.log("Optional content passed: condition evaluation, atomic visibility, cancellation, detached state, and HEP v7 roundtrips.");
+  console.log("Optional content passed: condition evaluation, zoom rules, atomic visibility, cancellation, detached state and HEP v9 roundtrips.");
 } finally { hooks.deregister(); }

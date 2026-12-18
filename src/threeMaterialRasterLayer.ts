@@ -34,6 +34,7 @@ import { monochromeRasterFragmentGlsl } from "./monochromeRasterWebGlShader";
 import { pagePlaceholderTime, pagePlaceholderVertexGlsl, pagePlaceholderFragmentGlsl } from "./pageLoadingPlaceholder";
 import { assessRasterCompression, type PreparedRasterCompression, type RasterCompressionFormat } from "./rasterCompression";
 import { ThreeRasterCompression } from "./threeRasterCompression";
+import { checkRasterBatch, rasterBatchContext } from "./threeRasterBatchPreparation";
 import { createThreeRasterTileTextures, markThreeRasterTextureForUpload, threeRasterTextureInfo } from "./threeRasterTextures";
 import {
   automaticRasterMemoryBudget,
@@ -221,6 +222,8 @@ export class ThreeMaterialRasterLayer {
   private textureBatchesDirty = true;
   private textureBatchPlanVersion = -1;
   private textureBatchingUnavailable = false;
+  private textureBatchContext?: object;
+  private readonly pendingBatchChecks = new Set<Promise<void>>();
 
   private readonly viewportUniform: THREE.Vector2;
   private readonly cameraCenterUniform: THREE.Vector2;
@@ -1162,7 +1165,14 @@ export class ThreeMaterialRasterLayer {
    */
   private syncTextureBatches(): void {
     const plan = this.drawPlan, runs = this.drawRuns;
-    if (!plan || !runs || !this.rasterRunIndices || this.textureBatchingUnavailable) return;
+    if (!plan || !runs || !this.rasterRunIndices || !this.rasterEntries.length) return;
+    const context = this.hostRenderer && rasterBatchContext(this.hostRenderer, this.materialBackend === "webgpu");
+    if (context !== this.textureBatchContext) {
+      this.textureBatchContext = context;
+      this.textureBatchesDirty = true;
+      this.textureBatchingUnavailable = false;
+    }
+    if (this.textureBatchingUnavailable) return;
     if (!this.textureBatchesDirty && plan.version === this.textureBatchPlanVersion) return;
     this.destroyTextureBatches();
     this.textureBatchesDirty = false;
@@ -1227,13 +1237,40 @@ export class ThreeMaterialRasterLayer {
 
   private addTextureBatch(batch: ThreeRasterTextureBatch<number>, plan: ThreeVectorDrawPlan): void {
     const webGpu = this.materialBackend === "webgpu";
+    const slots = threeRasterTextureBatchSlots(batch.textures.length, this.textureBatchLimit());
+    const context = this.textureBatchContext;
+    if (this.hostRenderer && context) {
+      const result = checkRasterBatch(this.hostRenderer, context, slots, !!this.pageTransforms, webGpu,
+        this.colorCompositing, () => this.disposed ? undefined : (webGpu ? this.createWebGpuTextureBatchMaterial(slots)
+          : this.createWebGlTextureBatchMaterial(slots)).material);
+      if (result === "failed") {
+        const smaller = slots > 8 ? 8 : slots > 4 ? 4 : slots > 2 ? 2 : 0;
+        if (smaller) {
+          for (const part of splitThreeRasterTextureBatches(batch.items, item => this.rasterEntries[item].texture, smaller)) {
+            if (part.items.length > 1) this.addTextureBatch(part, plan);
+          }
+        }
+        return;
+      }
+      if (result !== "ready") {
+        if (!this.pendingBatchChecks.has(result)) {
+          this.pendingBatchChecks.add(result);
+          void result.then(() => {
+            this.pendingBatchChecks.delete(result);
+            if (this.disposed || context !== this.textureBatchContext) return;
+            this.textureBatchesDirty = true;
+            this.onChange?.();
+          });
+        }
+        return;
+      }
+    }
     const geometry = createThreeRasterTextureBatchGeometry(batch.items.map((item, index) => {
       const source = this.rasterEntries[item].image!.source;
       return { rasterIndex: item, matrix: normalizeRasterMatrix(source.matrix), opacity: source.opacity ?? 1,
         clipIndex: this.vectorClipIndices[item] ?? -1, slot: batch.slots[index],
         pageIndex: this.pageTransforms?.page("raster", item).page };
     }), !!this.pageTransforms, webGpu);
-    const slots = threeRasterTextureBatchSlots(batch.textures.length, this.textureBatchLimit());
     let pool = this.textureBatchMaterials.get(slots);
     if (!pool) this.textureBatchMaterials.set(slots, pool = []);
     const used = this.textureBatchMaterialsUsed.get(slots) ?? 0;

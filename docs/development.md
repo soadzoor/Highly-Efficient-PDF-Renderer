@@ -305,6 +305,15 @@ scheduler take paints in span order (`orderRunsBySpan`) rather than source
 order, and `scenePaintGraphSpanOrdered` replaces the old source-order check.
 The graph tests clipped bounds for emptiness after applying the coverage
 margin so an antialiased hairline near a clip can still constrain paint order.
+
+The default `paintOrdering: "auto"` uses the optimization above.
+`paintOrdering: "strict"` gives scheduling and compositing a separate scene
+identity in `paintOrdering.ts` while sharing the source arrays. The scheduler
+keeps its power-of-two scale buckets without the thumbnail margin cap.
+The static graph cannot prove a finite separation at every scale, so strict
+mode skips moving roots across composites. Paints within each span still
+batch when their coverage or colors permit it.
+
 If a custom graph reverses paints within a span, native renderers submit
 individual paints and Three.js uses graph neighbours for batching. The plans
 repeat this check when colour changes alter the span boundaries.
@@ -384,6 +393,14 @@ constants for whole-image quads. In WebGPU,
 single-image pack, clip and output functions. Each slot keeps its own binding:
 Three would otherwise merge slots that share a texture at build time. The
 material reads each instance's clip root from the `aVectorClipIndex` stream.
+Before substituting a batch for its images, `threeRasterBatchPreparation.ts`
+probes the WebGL program or verifies a representative WebGPU pipeline.
+Checks are shared by slot count, page transforms, color mode and context or
+device lifetime. A failed variant is split into smaller batches in paint
+order. Individual draws remain active while checks run. WebGL checks and
+mixed-vector preparation share the context lifetime and link polling in
+`threeRawProgram.ts`.
+
 Both backends split images as native `queueRaster` does. They follow the shared `ThreeVectorDrawPlan` order,
 stop at compositor segments and are not built when a plan visits segments out of
 order. Batch meshes publish `heprDrawRanges` and an `aRasterIndex` instance

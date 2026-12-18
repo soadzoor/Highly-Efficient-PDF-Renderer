@@ -3,7 +3,7 @@ import { hasSelectedHepLod, promptForHepLod } from "./hepLodPrompt";
 import { resolveHepLodOptions } from "./hepLodOptions";
 import { createThreeLinkNavigation } from "./threeLinkNavigation";
 import { createReaderViewport, type ReaderView } from "./readerViewport";
-import { computeReaderPageRects, readerContentMetrics, readerFitZoom, readerViewFromScroll } from "./readerGeometry";
+import { computeReaderPageRects, readerContentMetrics, readerFitZoom, readerInitialFit, readerViewFromScroll } from "./readerGeometry";
 import type { VectorScene } from "./pdfVectorExtractor";
 import type { ThumbnailPixels } from "./thumbnailTypes";
 import { getEditorSceneTranslationHint } from "./editorScenePreview";
@@ -1549,7 +1549,7 @@ function getInitialReaderView(object: HeprThreePdfObject): ReaderView {
   const rects = getReaderPageRects(object);
   const width = Math.max(1, canvasElement.clientWidth);
   const height = Math.max(1, canvasElement.clientHeight);
-  const zoom = readerFitZoom(rects, 0, width, height, "width");
+  const zoom = readerFitZoom(rects, 0, width, height, readerInitialFit(rects));
   const metrics = readerContentMetrics(rects, zoom, width, height);
   return readerViewFromScroll(metrics, Math.max(0, (metrics.surfaceWidth - width) / 2), 0);
 }

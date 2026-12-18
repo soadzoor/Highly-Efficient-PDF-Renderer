@@ -23,9 +23,11 @@ try {
     getPresentedViewState: () => nativeView, getPresentedFrameSerial: () => 0, getTextLodStats: () => null
   }, { get: (target, key) => target[key] ?? (() => {}) });
   const pdf = await createThreePdfObject({ scene: source, sourceLabel: "independent page culling", sourceKind: "scene" },
-    { rendererType: "webgl", vectorLod: "off", textLod: "off", threeColorCompositing: "display" },
+    { rendererType: "webgl", paintOrdering: "strict", vectorLod: "off", textLod: "off", threeColorCompositing: "display" },
     undefined, undefined, () => native);
   const views = await pdf.getPages();
+  const { strictPaintOrdering } = await import("../src/paintOrdering.ts");
+  assert(views.every(view => strictPaintOrdering(view.drawPlan.scene)), "each page inherits strict scheduling");
   const outer = new THREE.Scene(); outer.add(pdf);
   const host = makeHost();
   const camera = new THREE.OrthographicCamera(-6, 6, 4.5, -4.5, 0.1, 100);
@@ -124,6 +126,21 @@ try {
   assert.deepEqual(composite.matrixWorld.elements, views[5].matrixWorld.clone().multiply(composite.matrix).elements,
     "content attached during the hook follows its page in the same frame");
 
+  // 64 CSS pixels across 12 PDF units is 400%. Only the smaller page
+  // falls below 300%. Doubling DPR alone must not change this.
+  views[5].scale.setScalar(0.5);
+  frame(12, 0, "independent zoom");
+  await pdf.pendingLayerUpdate;
+  assert.deepEqual([0, 5].map(index => pdf.layerVisibility.isVisible(index)), [true, false]);
+  host.getPixelRatio = () => 2;
+  frame(12, 0, "high DPI");
+  await pdf.pendingLayerUpdate;
+  assert.deepEqual([0, 5].map(index => pdf.layerVisibility.isVisible(index)), [true, false]);
+  host.viewport.set(0, 0, 32, 24);
+  frame(12, 0, "smaller CSS viewport");
+  await pdf.pendingLayerUpdate;
+  assert.deepEqual([0, 5].map(index => pdf.layerVisibility.isVisible(index)), [false, false]);
+
   // Model WebGPU's active depth material using the mock host. One page
   // keeps drawing with it, the other temporarily displays a texture.
   const disposals = [0, 0];
@@ -188,8 +205,12 @@ function fixture(buildStrokeScene) {
     textGlyphMetaA: f([0, 4, 2, 5]), textGlyphMetaB: f([7, 8, 0, 0]),
     textGlyphSegmentsA: glyphA, textGlyphSegmentsB: glyphB,
     clipPaths: [{ parent: -1, fillRule: 0, edges: f([0, 0, 10, 0, 10, 0, 10, 10, 10, 10, 0, 10, 0, 10, 0, 0]) }],
+    optionalContent: {
+      groups: [{ id: "detail", name: "Detail", usedInView: true, locked: false, defaultVisible: true, zoom: { min: 3, max: 6 } }],
+      conditions: [{ kind: "group", groupId: "detail" }], order: [], radioGroups: []
+    },
     drawRuns: [
-      { kind: "stroke", first: 0, count: 1 },
+      { kind: "stroke", first: 0, count: 1, optionalContent: 0 },
       { kind: "fill", first: 0, count: 1 },
       { kind: "text", first: 0, count: 1, clipIndex: 0 }
     ],

@@ -1,4 +1,6 @@
+import { paintScene, type PaintOrdering } from "./paintOrdering";
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
+import { READER_ACTUAL_SIZE_ZOOM } from "./readerGeometry";
 import { requireThreeWebGpuBackend, type ThreeWebGpuBackend } from "./threeMaterialBackend";
 import { ThreePageTransforms } from "./threePageTransforms";
 import { updateThreePageBatchFrame } from "./threePageBatchFrame";
@@ -189,6 +191,8 @@ export type HeprColorInput = number | string | [number, number, number];
  * ```
  */
 export interface HeprThreeObjectOptions {
+  /** Keep full paint coverage margins at every scale with "strict". Defaults to "auto". */
+  paintOrdering?: PaintOrdering;
   /** Optional background text recognition. Defaults to disabled. */
   textRecognition?: TextRecognitionSetting;
   /**
@@ -317,6 +321,7 @@ interface DerivedThreeCameraView {
 }
 
 interface RendererConfig {
+  paintOrdering: PaintOrdering;
   threeColorCompositing: ThreeColorCompositing;
   vectorLodMode: VectorLodMode;
   textLodMode: TextLodMode;
@@ -330,7 +335,7 @@ interface RendererConfig {
 export interface HeprThreePdfObjectEventMap extends THREE.Object3DEventMap {
   /** Request another frame for asynchronous content, overlays or visible loading animation. */
   change: { reason: "primitive-highlights-ready" | "pages-loaded" | "raster-ready" | "page-loading-animation" | "editor-preview" |
-    "mixed-vector-batching" | "mixed-vector-ready" | "fill-rendering" | "stroke-rendering" | "text-recognized" };
+    "mixed-vector-batching" | "mixed-vector-ready" | "fill-rendering" | "stroke-rendering" | "text-recognized" | "zoom-layers" };
 }
 
 /**
@@ -505,7 +510,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     let batch: HeprThreePdfObject | null = null;
     let table: ThreePageTransforms | undefined;
     const config = this.rendererConfig;
-    const options: HeprThreeObjectOptions = { rendererType: this.rendererType,
+    const options: HeprThreeObjectOptions = { rendererType: this.rendererType, paintOrdering: config.paintOrdering,
       vectorLod: config.vectorLodMode, textLod: config.textLodMode, curveStrokes: config.strokeCurveEnabled, minimumStrokeWidth: config.minimumStrokeWidth,
       vectorOnly: config.textVectorOnly, threeColorCompositing: config.threeColorCompositing,
       pageBackground: config.pageBackground.slice(0, 3) as [number, number, number], pageBackgroundOpacity: config.pageBackground[3],
@@ -684,6 +689,11 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     if (profile) {
       profile.add("three.pageCount", this.pageViews!.length);
       profile.add("three.visiblePages", table.visibility.reduce((sum, visible) => sum + visible, 0));
+    }
+    if (frame.approximated && this.rendererConfig.paintOrdering === "strict") {
+      this.pageBatchReason = "overlapping-page-paints";
+      this.pageBatchFringesApproximated = false;
+      return null;
     }
     this.pageBatchReason = frame.reason;
     this.pageBatchFringesApproximated = frame.approximated;
@@ -1288,7 +1298,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       maxY: this.sceneBounds.maxY - this.sceneCenterY
     };
     this.dataToLocalMatrix.makeTranslation(-this.sceneCenterX, -this.sceneCenterY, 0);
-    this.drawPlan = this.deferredMaterials ? null : this.sceneData.drawRuns ? drawPlan ?? new ThreeVectorDrawPlan(this.sceneData) : null;
+    this.drawPlan = this.deferredMaterials ? null : this.sceneData.drawRuns ? drawPlan ?? new ThreeVectorDrawPlan(this.sceneData, null, false, rendererConfig.paintOrdering) : null;
     const tint = this.rendererConfig.vectorOverride;
     this.drawPlan?.setBlackDarkenSourceOverEnabled(tint[3] <= 0 ||
       (tint[0] === 0 && tint[1] === 0 && tint[2] === 0));
@@ -1324,7 +1334,8 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
         context.signal.addEventListener("abort", release, { once: true });
         try {
           for (const object of this.pageViews?.map(page => page.object) ?? [this]) {
-            const prepared = await object.retainedReplay?.prepare(snapshot, context);
+            if (!object.retainedReplay) continue;
+            const prepared = await object.retainedReplay.prepare(snapshot, context);
             if (!prepared) continue;
             context.signal.throwIfAborted();
             const materials = object.rasterMaterialLayer.prepareRasterLayerUpdates(prepared.layers);
@@ -1648,7 +1659,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
 
   private contentOptions(): HeprThreeObjectOptions {
     const config = this.rendererConfig;
-    return { rendererType: this.rendererType, vectorLod: config.vectorLodMode, textLod: config.textLodMode,
+    return { rendererType: this.rendererType, paintOrdering: config.paintOrdering, vectorLod: config.vectorLodMode, textLod: config.textLodMode,
       curveStrokes: config.strokeCurveEnabled, minimumStrokeWidth: config.minimumStrokeWidth, vectorOnly: config.textVectorOnly,
       threeColorCompositing: config.threeColorCompositing,
       pageBackground: config.pageBackground.slice(0,3) as [number,number,number], pageBackgroundOpacity: config.pageBackground[3],
@@ -3031,7 +3042,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       }
       if (this.pageOwner) this.paintCompositor.setPageDepth(this.clipFromDataMatrix);
       await this.paintCompositor.compileForRenderer(renderer as unknown as ThreePaintHostRenderer & ThreeShaderCompileHost,
-        roots, signal, this.sceneData);
+        roots, signal, paintScene(this.sceneData, this.rendererConfig.paintOrdering));
       outer.push(this.paintCompositor.mesh);
     } else {
       outer.push(...roots);
@@ -3593,6 +3604,43 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
     }
   }
 
+  /** PDF magnification is measured in CSS pixels. For a tilted page use the
+   * longer projected unit axis at its centre, independent of LOD and DPR. */
+  private updateZoomLayers(renderer: ThreeHostRenderer, camera: THREE.Camera): void {
+    if (this.pageOwner || !this.layerVisibility.hasZoomRules) return;
+    const viewport = readThreeRendererViewportPixels(renderer);
+    const ratio = renderer.getRenderTarget?.() ? 1 : renderer.getPixelRatio?.() ?? 1;
+    const world = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const document = new THREE.Matrix4().multiplyMatrices(world, this.matrixWorld);
+    const data = new THREE.Matrix4().multiplyMatrices(document, this.dataToLocalMatrix).elements;
+    const rects = this.sceneData.pageRects;
+    const projectedScale = (m: THREE.Matrix4["elements"], x: number, y: number): number => {
+      const w = m[3] * x + m[7] * y + m[15];
+      if (!(w > 0)) return NaN;
+      const u = (m[0] * x + m[4] * y + m[12]) / w, v = (m[1] * x + m[5] * y + m[13]) / w;
+      const width = Math.hypot((m[0] - m[3] * u) * viewport.width, (m[1] - m[3] * v) * viewport.height);
+      const height = Math.hypot((m[4] - m[7] * u) * viewport.width, (m[5] - m[7] * v) * viewport.height);
+      return Math.max(width, height) / (2 * w * ratio * READER_ACTUAL_SIZE_ZOOM);
+    };
+    // The Reader moves pages by translation. Measure the orthographic
+    // scale once instead of projecting every page in a book a second time.
+    const common = !data[3] && !data[7] && !data[11] ? projectedScale(data, 0, 0) : undefined;
+    const scale = (page: number): number => {
+      const object = this.pageViews?.[page]?.object;
+      if (common !== undefined && (!object || (object.parent === this && object.matrixAutoUpdate && object.matrixWorldAutoUpdate &&
+          object.scale.x === 1 && object.scale.y === 1 && !object.quaternion.x && !object.quaternion.y && !object.quaternion.z))) return common;
+      const m = object ? object.updateViewClipMatrix(world, object.parent === this ? document : null).elements : data;
+      const i = page * 4;
+      return projectedScale(m, (rects[i] + rects[i + 2]) / 2, (rects[i + 1] + rects[i + 3]) / 2);
+    };
+    const pending = this.layerVisibility.setMagnification(!this.pageViews && common !== undefined ? common : scale);
+    if (pending) void this.trackLayerUpdate(pending).then(() => {
+      if (!this.isDisposed) this.dispatchEvent({ type: "change", reason: "zoom-layers" });
+    }, error => {
+      if (error?.name !== "AbortError") console.warn("[HEPR] Could not update PDF zoom layers.", error);
+    });
+  }
+
   private syncFrame(renderer: ThreeHostRenderer, camera: THREE.Camera, shaderPreparationOnly = false): void {
     this.restoreVectorRenderingVisibility();
     this.mixedVectorLayer?.restore();
@@ -3602,6 +3650,7 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       this.textRecognitionDisplayed = true;
       this.scheduleTextRecognition();
       this.updatePageDemand(renderer, camera);
+      this.updateZoomLayers(renderer, camera);
     }
     if (this.pageViews && !this.isDisposed) {
       // Pages still in the loaded layout draw exactly the document. Its own
@@ -3936,7 +3985,8 @@ export class HeprThreePdfObject extends THREE.Group<HeprThreePdfObjectEventMap> 
       if (this.strokeRenderingEnabled && this.strokeMaterialLayer) roots.push(this.strokeMaterialLayer.mesh);
       if (this.strokeRenderingEnabled && this.vectorLodStrokeLayer) roots.push(this.vectorLodStrokeLayer.group);
       if (!shaderPreparationOnly) {
-        this.paintCompositor.render(renderer as unknown as ThreePaintHostRenderer, this.sceneData, roots,
+        this.paintCompositor.render(renderer as unknown as ThreePaintHostRenderer,
+          paintScene(this.sceneData, this.rendererConfig.paintOrdering), roots,
           materialLayerViewport.width, materialLayerViewport.height,
           condition => this.layerVisibility.isVisible(condition),
           bounds => projectThreePdfCompositeBounds(bounds, this.clipFromDataMatrix, materialLayerViewport.width, materialLayerViewport.height, this.rendererType),
@@ -5138,7 +5188,7 @@ async function createThreePdfContent(
     );
   await yieldControl();
   const nativeRenderer: RendererApi = reuseRenderer ?? (pageRenderer ? pageRenderer(renderCanvas) : await waitForLoad(
-    createNativeRenderer(rendererType, renderCanvas).then<RendererApi>((renderer) => {
+    createNativeRenderer(rendererType, renderCanvas, rendererConfig.paintOrdering).then<RendererApi>((renderer) => {
       if (signal?.aborted) {
         renderer.dispose();
         signal.throwIfAborted();
@@ -5259,7 +5309,7 @@ function* createThreePdfMaterialSteps(loadedScene: ThreePdfSceneSource, renderer
 ): Generator<void, ThreePdfMaterialContent> {
   const owned: { dispose(): void }[] = [];
   let complete = false;
-  const drawPlan = loadedScene.scene.drawRuns ? new ThreeVectorDrawPlan(loadedScene.scene, pageTransforms?.runPages, true) : undefined;
+  const drawPlan = loadedScene.scene.drawRuns ? new ThreeVectorDrawPlan(loadedScene.scene, pageTransforms?.runPages, true, rendererConfig.paintOrdering) : undefined;
   const useVectorLodStrokeLayer = shouldUseVectorStrokeLod(rendererConfig.vectorLodMode, rendererType, loadedScene.scene.segmentCount);
   try {
     const materialBackend = rendererType === "webgpu" ? "webgpu" : "webgl";
@@ -5398,16 +5448,17 @@ function createThreePdfMaterials(loadedScene: ThreePdfSceneSource, rendererConfi
 
 async function createNativeRenderer(
   rendererType: HeprRendererType,
-  renderCanvas: HTMLCanvasElement
+  renderCanvas: HTMLCanvasElement,
+  paintOrdering: PaintOrdering
 ): Promise<RendererApi> {
   if (rendererType === "webgpu") {
     const { WebGpuPdfRenderer } = await import("./webGpuPdfRenderer");
-    return WebGpuPdfRenderer.createDeferred(renderCanvas);
+    return WebGpuPdfRenderer.createDeferred(renderCanvas, { paintOrdering });
   }
   const { WebGlPdfRenderer } = await import("./webGlPdfRenderer");
   const { deferRendererInitialization } = await import("./deferredRendererInitialization");
   return deferRendererInitialization(renderCanvas, WebGlPdfRenderer.prototype,
-    () => new WebGlPdfRenderer(renderCanvas));
+    () => new WebGlPdfRenderer(renderCanvas, { paintOrdering }));
 }
 
 /**
@@ -5507,6 +5558,7 @@ function normalizeRendererConfig(options: HeprThreeObjectOptions): RendererConfi
         : 1;
 
   return {
+    paintOrdering: options.paintOrdering ?? "auto",
     threeColorCompositing: options.threeColorCompositing === "display"
       ? "display"
       : "linear",

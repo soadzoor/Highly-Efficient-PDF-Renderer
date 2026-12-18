@@ -118,7 +118,9 @@ export function createThreePdfLayerControls(options: ThreePdfLayerControlsOption
         do {
           assertCurrent();
           revision = owner.layerVisibilityRevision;
-          const changes = owner.getLayers().filter(layer => layer.visible !== layer.defaultVisible)
+          // A Zoom recommendation can differ from the default without a user
+          // edit. Conversely an explicit choice may match the default.
+          const changes = owner.getLayers().filter(layer => layer.zoom ? layer.zoomOverridden : layer.visible !== layer.defaultVisible)
             .map(({ id, visible }) => ({ id, visible }));
           const annotations = owner.getAnnotationLayers();
           // PDF defaults can enable several radio alternatives. Reset preserves

@@ -317,6 +317,65 @@ try {
     assert.deepEqual(releases.map(count => count()), [1, 1, 1]);
   }
 
+  // The host may reject a pipeline without rejecting compileAsync. Until
+  // validation succeeds, a page must keep every original mesh attached.
+  for (const backend of ["webgl", "webgpu"]) {
+    const scene = createEmptyVectorScene();
+    scene.pageCount = 1;
+    scene.pageRects = new Float32Array([0, 0, 400, 400]);
+    scene.rasterLayers = Array.from({ length: 14 }, (_, index) => image(index));
+    scene.drawRuns = [{ kind: "raster", first: 0, count: 14 }];
+    const make = () => new ThreeMaterialRasterLayer(scene, { materialBackend: backend, webGpu,
+      drawPlan: new ThreeVectorDrawPlan(scene), pageBackground: [1, 1, 1, 1] });
+    const layer = make(), sibling = make();
+    let attempts = 0, failures = 1;
+    const gl = { canvas: new EventTarget(), createShader: () => ({}), createProgram: () => ({}),
+      shaderSource() {}, compileShader() {}, attachShader() {}, linkProgram() { attempts++; },
+      getShaderParameter: () => true, getProgramParameter: () => attempts > failures,
+      getProgramInfoLog: () => "rejected link", deleteShader() {}, deleteProgram() {} };
+    const host = { getContext: () => gl, _pipelines: { getForRender: () => ({}) },
+      backend: { get: () => attempts > failures ? { pipeline: {} } : { error: true } },
+      async compileAsync(scene) { attempts++; this._pipelines.getForRender(scene.children[0]); } };
+    const warnings = [], warn = console.warn;
+    console.warn = message => warnings.push(message);
+    try {
+      for (const page of [sibling, layer]) {
+        page.setHostRenderer(host);
+        page.setVisible(true);
+        page.setTextureResidency(true);
+        page.updateFrame(view, viewport);
+        assert(page.rasterEntries.every(entry => entry.mesh.parent === page.group));
+      }
+      sibling.dispose();
+      const settle = async () => {
+        while (layer.pendingBatchChecks.size) {
+          await Promise.all(layer.pendingBatchChecks);
+          layer.updateFrame(view, viewport);
+        }
+      };
+      await settle();
+      assert.equal(attempts, 2, "one shared rejection, one smaller successful variant");
+      assert.deepEqual(layer.textureBatches.map(batch => batch.items.length), [8, 6]);
+      assert.equal(warnings.length, 1);
+      failures = Infinity;
+      if (backend === "webgl") {
+        gl.isContextLost = () => true;
+        gl.canvas.dispatchEvent(new Event("webglcontextlost"));
+        layer.updateFrame(view, viewport);
+        assert.equal(layer.pendingBatchChecks.size, 0, "a lost context never queues shader retries");
+        gl.isContextLost = () => false;
+      }
+      else host.backend.device = {};
+      layer.updateFrame(view, viewport);
+      await settle();
+      assert.equal(attempts, 6, "a new lifetime tries 14, 8, 4 and 2 slots");
+      assert(layer.rasterEntries.every(entry => entry.mesh.parent === layer.group));
+      assert.equal(layer.textureBatches.length, 0);
+      layer.updateFrame(view, viewport);
+      assert.equal(layer.pendingBatchChecks.size, 0, "a failed variant stays disabled");
+    } finally { console.warn = warn; layer.dispose(); }
+  }
+
   // Plan-less layers keep one draw per image.
   {
     const scene = createEmptyVectorScene();

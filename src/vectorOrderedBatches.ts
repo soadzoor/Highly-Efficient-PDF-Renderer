@@ -5,6 +5,7 @@ import type { VectorStrokeLodRuntime } from "./vectorStrokeLodCore";
 import { explicitStrokePaintOrigins } from "./vectorStrokePaintOrder";
 import { scenePaintGraphSpanOrdered, scenePaintSpanSegments } from "./scenePaintGraph";
 import { sceneRequiresPaintCompositing } from "./scenePaintVisibility";
+import { paintScene, type PaintOrdering } from "./paintOrdering";
 import { orderRunsBySpan, VectorPageDrawScheduler } from "./vectorPageDrawScheduler";
 import { VectorStrokeRedundancy } from "./vectorStrokeRedundancy";
 import { VectorRunClipElision } from "./vectorRunClipElision";
@@ -115,8 +116,9 @@ export class VectorOrderedBatches {
   get colorBatchingEnabled(): boolean { return this.redundancyEnabled && this.strokeColorsMatchSource; }
   get blackDarkenSourceOverEnabled(): boolean { return this.colorBatchingEnabled && this.blackPreserved; }
 
-  constructor(scene: VectorScene, runtime: VectorStrokeLodRuntime | null, fills = vectorFillDrawData(scene)) {
-    this.scene = scene;
+  constructor(scene: VectorScene, runtime: VectorStrokeLodRuntime | null, fills = vectorFillDrawData(scene),
+    ordering: PaintOrdering = "auto") {
+    this.scene = paintScene(scene, ordering);
     this.runtime = runtime;
     this.fillSelection = new VectorFillDrawSelection(fills);
     this.cullingPadding = (runtime?.levels.at(-1)?.tolerance ?? 0) * 2;

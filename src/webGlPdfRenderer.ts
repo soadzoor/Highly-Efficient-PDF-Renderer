@@ -1,3 +1,5 @@
+import { paintScene, type PaintOrdering } from "./paintOrdering";
+import { canvasMagnification } from "./readerGeometry";
 import { normalizeMinimumStrokeWidth } from "./minimumStrokeWidth";
 import { buildCompactMonochromeAtlas, type CompactMonochromeAtlas } from "./compactMonochromeRaster";
 import {
@@ -293,6 +295,7 @@ export interface ViewStateUpdateOptions {
 
 /** WebGL native renderer construction options. */
 export interface WebGlPdfRendererOptions {
+  paintOrdering?: PaintOrdering;
   /** Preserve the WebGL drawing buffer after presentation. */
   preserveDrawingBuffer?: boolean;
   /** Minimum vector stroke width in final device pixels; 0 disables it. Booleans map to 0/1. */
@@ -729,6 +732,7 @@ export class WebGlPdfRenderer {
   /** Per kind, canonical run indices sorted by their first primitive. */
   private runLookup: CanonicalRunLookup | null = null;
   private orderedInstanceBuffer: WebGLBuffer | null = null;
+  private readonly paintOrdering: PaintOrdering;
   private mixedVectorBatchingEnabled = true;
   private mixedVectorBatchingUnavailable = false;
   private mixedVectorBatches: MixedVectorBatches | null = null;
@@ -947,6 +951,15 @@ export class WebGlPdfRenderer {
   private rafHandle = 0;
 
   private frameListener: FrameListener | null = null;
+  private magnificationListener: ((scale: number) => void) | null = null;
+  setMagnificationListener(listener: ((scale: number) => void) | null): void {
+    this.magnificationListener = listener;
+  }
+
+  private notifyMagnification(zoom: number): void {
+    this.magnificationListener?.(canvasMagnification(this.canvas, zoom));
+  }
+
   private frameDrawCalls = 0;
 
   private lastFillDrawFirst = 0;
@@ -1065,6 +1078,7 @@ export class WebGlPdfRenderer {
     }
 
     this.gl = context as WebGL2RenderingContext;
+    this.paintOrdering = options.paintOrdering ?? "auto";
     this.mixedVectorBatchingEnabled = options.mixedVectorBatching !== false;
     // Separate sampler slots prevent stroke/fill/text switches from rebinding
     // one another's textures. Other rendering paths retain their existing slots.
@@ -1546,6 +1560,7 @@ export class WebGlPdfRenderer {
       usedCulling: this.scene?.drawRuns ? this.orderedRunsCulled : !this.usingAllSegments,
       zoom: 1 / localUnitsPerPixel
     };
+    this.notifyMagnification(stats.zoom);
     this.frameListener?.(stats);
     return stats;
   }
@@ -2410,6 +2425,7 @@ export class WebGlPdfRenderer {
     }
     this.externalFrameDriver = true;
     this.frameListener = null;
+    this.magnificationListener = null;
     this.interactionViewportProvider = null;
     this.destroyVectorMinifyResources();
     this.destroyVectorLodResources();
@@ -2630,6 +2646,7 @@ export class WebGlPdfRenderer {
   private renderFrame(timestamp: number, profile: RenderPerformanceProfiler | null): void {
     profile?.beginSection("cameraAndState");
     const isCameraAnimating = this.updateCameraWithDamping(timestamp);
+    this.notifyMagnification(this.zoom);
     this.updatePanReleaseVelocitySample(timestamp);
     const gl = this.gl;
     this.ensureRenderState();
@@ -4278,9 +4295,9 @@ export class WebGlPdfRenderer {
       } : null;
       const colorBatchingEnabled = plan?.colorBatchingEnabled ?? false;
       const blackDarkenSourceOverEnabled = plan?.blackDarkenSourceOverEnabled ?? false;
-      const segments = scenePaintSpanSegments(this.scene!, colorBatchingEnabled, blackDarkenSourceOverEnabled);
+      const segments = scenePaintSpanSegments(paintScene(this.scene!, this.paintOrdering), colorBatchingEnabled, blackDarkenSourceOverEnabled);
       try {
-        this.paintCompositor.render(this.scene!, width, height, (spanRuns, shapeOnly) => {
+        this.paintCompositor.render(paintScene(this.scene!, this.paintOrdering), width, height, (spanRuns, shapeOnly) => {
           this.invalidateOrderedState();
           this.paintShapeOnly = shapeOnly;
           const previous = strokes;
@@ -6196,7 +6213,7 @@ export class WebGlPdfRenderer {
     this.vectorLodStats = null;
     this.orderedBatches = scene.drawRuns ? new VectorOrderedBatches(scene,
       this.vectorLodRuntime && this.vectorLodRuntime.levels.length > 1 ? this.vectorLodRuntime : null,
-      this.fillDrawData ?? undefined) : null;
+      this.fillDrawData ?? undefined, this.paintOrdering) : null;
     this.orderedRunCuller = this.thumbnailMode ? null : this.orderedBatches?.createRunCuller() ?? null;
     if (this.orderedTextLod) this.orderedRunCuller?.includeTextLod(this.orderedTextLod.data);
     this.runLookup = buildCanonicalRunLookup(scene);

@@ -829,8 +829,9 @@ choose a compact layout.
 Page selection and grid options apply when loading a PDF. A HEP file contains
 an already-composed scene, so these options do not change its pages or layout.
 
-The native and Three demos initially show multipage PDFs and HEPs in **Reader**:
-a centered vertical column with ordinary scrolling and lazy page thumbnails.
+The native and Three.js demos open multipage PDFs and HEPs in **Reader** with
+**Fit Page** selected so the entire first page is visible. Reader displays a
+centered vertical column with ordinary scrolling and lazy page thumbnails.
 Use the compact toolbar to jump to a page, enter a zoom percentage, fit the page
 width or whole page, find text, or open advanced settings. Ctrl/Cmd+wheel and
 pinch zoom the document; unmodified wheel and touch dragging scroll. The
@@ -1210,8 +1211,11 @@ Dependency margins follow the renderer's coverage: strokes include their width
 and screen-space antialiasing, while fill and transformed glyph quads need only a
 small rasterization margin around their existing bounds. Zooming out therefore
 does not artificially expand fill/text dependencies by the larger stroke margin.
-Overlapping paints still retain their required order, including all stroke LOD
-levels; unknown projection scales keep source order.
+The default `paintOrdering: "auto"` caps these margins for small thumbnails,
+so very close paints can swap order in a large overview. For comparisons
+where subpixel differences matter, set `paintOrdering: "strict"` when
+creating the renderer or PDF object. This can cost extra draws. It leaves
+stroke and text detail settings unchanged.
 
 For scenes with explicit paint order, native and Three.js rendering also omit
 redundant opaque straight strokes from their temporary draw lists. Comparisons
@@ -1532,10 +1536,11 @@ an unchanged position update the batch's texture in place; layer visibility,
 residency, replanning and other replacements rebuild the batches on the next
 frame. `three.rasterDraws` counts image draws after batching,
 `three.rasterTextureBatchesCreated` counts batches built in a frame and
-`three.rasterTextureBatchRebuild` times their construction. If batch
-construction fails, the layer logs a warning and restores the original
-image draws. This fallback covers material setup. Three.js can still report
-shader compilation errors later during rendering.
+`three.rasterTextureBatchRebuild` times their construction. The first frame
+can draw images individually while Three.js checks the batch shader. A
+failed WebGL link or WebGPU pipeline check logs a warning and retries with
+fewer texture slots. If no batch works, the images keep their individual
+draws. A restored WebGL context or new WebGPU device gets fresh checks.
 
 In the Three.js WebGL integration, each fill, stroke and text layer reads its
 float geometry stores from one packed texture instead of up to eight separate
@@ -2007,6 +2012,12 @@ they are not an automatic continuous FPS benchmark. Profiling itself has overhea
 `heprPerf.start({ gpu: false })` provides a CPU-only capture. Rendering remains
 unchanged by the capture, and the HUD text updates at most ten times per second
 while camera and interaction processing continue every frame.
+
+Some PDFs switch layers as you zoom. For example, on PDF page 269 of the
+ISO 32000-2 sponsored edition, Figure 48's detail image appears at 300%
+and disappears at 600%. Changing a layer manually keeps your choice until
+you reset the layers. If an older HEP file lacks the zoom rules, reopen
+the original PDF or convert it again to enable them.
 
 The Three.js example preserves applied layer visibility when switching WebGL/WebGPU
 backends, including a panel change still finishing when the switch begins. Layer

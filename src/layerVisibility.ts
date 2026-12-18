@@ -15,7 +15,18 @@ export function createLayerVisibilityController(options: LayerVisibilityOptions)
   let controller: OptionalContentController | null = null;
   let replay: RetainedPageReplay | null = null;
   let snapshot: OptionalContentSnapshot | null = null;
+  let zoomRenderer: RendererApi | undefined;
+  const bindZoom = (): void => {
+    zoomRenderer?.setMagnificationListener?.(null);
+    zoomRenderer = controller?.hasZoomRules ? options.getRenderer() : undefined;
+    zoomRenderer?.setMagnificationListener?.(scale => {
+      void controller?.setMagnification(scale)?.catch(error => {
+        if (error?.name !== "AbortError") console.warn("[HEPR] Could not update PDF zoom layers.", error);
+      });
+    });
+  };
   const rememberedVisibility = new Map<string, boolean>();
+  const zoomOverrides = new Set<string>();
   const listeners = new Set<OptionalContentListener>();
   const notify = (value: OptionalContentSnapshot, remember = true): void => {
     snapshot = value;
@@ -25,6 +36,7 @@ export function createLayerVisibilityController(options: LayerVisibilityOptions)
     for (const listener of listeners) { try { listener(value); } catch { /* Isolate host observers. */ } }
   };
   return {
+    setMagnification: (scale: number) => controller?.setMagnification(scale) ?? Promise.resolve(),
     getLayers: () => controller?.getLayers() ?? [],
     getLayerOrder: () => controller?.getOrder() ?? [],
     getOptionalContentVisibility: () => snapshot,
@@ -52,7 +64,14 @@ export function createLayerVisibilityController(options: LayerVisibilityOptions)
     sceneChanged(preserveVisibility = false): Promise<void> {
       const next = options.getScene();
       if (next === scene) return Promise.resolve();
-      if (!preserveVisibility) rememberedVisibility.clear();
+      if (!preserveVisibility) {
+        rememberedVisibility.clear();
+        zoomOverrides.clear();
+      } else for (const layer of controller?.getLayers() ?? []) if (layer.zoom) {
+        rememberedVisibility.set(layer.id, layer.visible);
+        if (layer.zoomOverridden) zoomOverrides.add(layer.id);
+        else zoomOverrides.delete(layer.id);
+      }
       controller?.dispose();
       replay?.dispose(); replay = null;
       controller = null;
@@ -85,9 +104,10 @@ export function createLayerVisibilityController(options: LayerVisibilityOptions)
               } finally { context.signal.removeEventListener("abort", abort); resources?.dispose(); }
             };
           } });
+        bindZoom();
         const target = controller;
         const changes = preserveVisibility ? target.getLayers().filter(layer => !layer.locked && layer.usedInView &&
-          rememberedVisibility.has(layer.id) && rememberedVisibility.get(layer.id) !== layer.visible)
+          rememberedVisibility.has(layer.id) && (layer.zoom ? zoomOverrides.has(layer.id) : rememberedVisibility.get(layer.id) !== layer.visible))
           .map(layer => ({ id: layer.id, visible: rememberedVisibility.get(layer.id)! })) : [];
         const annotations = preserveVisibility ? scene.optionalContent?.groups.filter(group => group.annotationId &&
           rememberedVisibility.has(group.id)).map(group => ({ id: group.annotationId!, visible: rememberedVisibility.get(group.id)! })) ?? [] : [];
@@ -99,17 +119,21 @@ export function createLayerVisibilityController(options: LayerVisibilityOptions)
             if (ids.length) await target.setAnnotationVisibility(ids, visible);
           }
         })();
-      }
+      } else bindZoom();
       return Promise.resolve();
     },
     rendererChanged(): void {
+      bindZoom();
       if (replay) {
         const resources = options.getRenderer().prepareRasterLayerUpdates?.(replay.getLayers());
         try { resources?.commit(); } finally { resources?.dispose(); }
       }
       if (snapshot) options.getRenderer().setOptionalContentVisibility?.(snapshot);
     },
-    dispose(): void { controller?.dispose(); replay?.dispose(); replay = null; controller = null; scene = null; snapshot = null; listeners.clear(); rememberedVisibility.clear(); }
+    dispose(): void {
+      controller?.dispose(); replay?.dispose(); replay = null; controller = null; bindZoom();
+      scene = null; snapshot = null; listeners.clear(); rememberedVisibility.clear(); zoomOverrides.clear();
+    }
   };
 }
 

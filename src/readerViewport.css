@@ -66,13 +66,14 @@
 
 .reader-toolbar button { cursor: pointer; white-space: nowrap; }
 .reader-toolbar select { cursor: pointer; }
+.reader-toolbar .reader-layout { padding-block: 0; }
 .reader-toolbar button:hover, .reader-toolbar button[aria-pressed="true"] { background: #e2e8f0; }
 .reader-toolbar button:disabled { opacity: .45; cursor: default; }
 .reader-toolbar select:disabled { cursor: default; }
 /* Native select popups ignore option cursors; the customizable select renders its options in-page. */
 @supports (appearance: base-select) {
   .reader-toolbar .reader-layout, .reader-toolbar .reader-layout::picker(select) { appearance: base-select; }
-  .reader-toolbar .reader-layout { gap: 6px; }
+  .reader-toolbar .reader-layout { display: inline-flex; align-items: center; gap: 6px; }
   .reader-toolbar .reader-layout::picker(select) {
     margin-block: 2px;
     padding: 4px;

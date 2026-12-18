@@ -8,6 +8,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ### Added
 
+- Native and Three.js renderers accept `paintOrdering: "strict"` for documents
+  where subpixel paint order matters. It keeps full coverage margins at every
+  zoom and keeps paints on their original side of compositing effects. The
+  default `"auto"` still favors fewer draws in large overviews. Stroke and
+  text detail settings remain independent.
 - The native and Three.js viewers enable **Cache shaders** by default to reuse
   WebGL programs and WebGPU pipelines across documents. Disable it in Settings
   to save GPU memory. Library users still opt in explicitly.
@@ -18,6 +23,8 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ### Changed
 
+- Open multipage PDFs and HEPs with **Fit Page** selected in the native and
+  Three.js viewers. Single-page documents keep their previous default.
 - Draw consecutive images with native WebGL's multi-texture batches in native
   WebGPU and in both Three.js backends. Whole images that paint one after
   another share one draw of up to 14 textures and 512 images, each keeping its
@@ -29,9 +36,11 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   still draw on their own, as do nearest-filtered images in Three.js. Native
   WebGPU batches fewer textures on devices that sample fewer than 16 per shader
   stage. Native WebGPU draws images individually until the batch pipeline
-  passes validation and grows each instance buffer as its batches grow. If
-  native validation or Three.js batch construction fails, the renderer logs
-  a warning and keeps the original image draws.
+  passes validation and grows each instance buffer as its batches grow.
+  Three.js also keeps individual images visible while checking WebGL linkage
+  or WebGPU pipeline creation. Failed checks warn and retry smaller batches
+  down to individual images. Page views share checks until the WebGL context
+  is lost or the WebGPU device changes.
 - Spend less CPU per composited Three.js frame. The compositor reuses cached
   draw selections for recorded paint spans without re-checking every run, or
   the instance data of a batch it draws whole, and keeps doing so after the set
@@ -115,13 +124,13 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   "The sfnt format 4 cmap is malformed". Like FreeType, the length is now
   bounded to the table, and a `font.sfnt-cmap-length-clamped` warning reports
   it. Subtables whose arrays are actually cut off are still refused.
-- Open PDFs whose default optional-content configuration has a View usage
-  application with a `/Zoom`, `/User` or `/Language` category, such as the
-  ISO 32000-2 sponsored edition, instead of failing with "Optional-content View
-  usage category /Zoom requires external viewer context". As in pdfium, these
-  categories are ignored: their layers keep the configured default state, and
-  an `optional-content.usage-category-ignored` warning names each one. A
-  `/View` category in the same application still applies.
+- Open PDFs with `/Zoom`, `/User` or `/Language` View usage categories, including
+  the ISO 32000-2 sponsored edition (#17). Native and Three.js viewers follow
+  `/Zoom` ranges until a manual layer choice overrides them. Reset restores
+  automatic visibility. Re-export older HEP files from the PDF to include
+  the ranges. Invalid ranges warn and retain the configured state. `/User`
+  and `/Language` still emit `optional-content.usage-category-ignored`. A
+  `/View` recommendation in the same application still applies.
 - Draw long documents with a few transparency groups or blend modes far more
   cheaply when many pages are visible. In the 1023-page ISO 32000-2 sponsored
   edition, six groups and twelve blend-mode paints turned off text LOD for the
@@ -135,9 +144,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   renderer. At 1920×1080 with all pages in view, the native draw plan selects
   77,104 text instances across 171 vector batches including fills and strokes.
   Native WebGL also releases the previous document's text selection on load.
-- Show a pointer cursor over the options of the Reader toolbar's Layout
-  dropdown, not only over its button. Browsers that support customizable
-  selects (`appearance: base-select`) now draw the option list in the page,
+- Vertically center the selected text in the Reader toolbar's Layout dropdown
+  in both viewers and show a pointer cursor over its options. Browsers that
+  support customizable selects (`appearance: base-select`) draw the list in the page,
   styled like the toolbar. Other browsers keep their native list, where an
   option's cursor cannot be styled.
 - Make the opt-in `test:conversion` and `test:browser` suites pass again; three
