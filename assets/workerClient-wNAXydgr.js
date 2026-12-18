@@ -1,0 +1,1 @@
+export{t as openPdfInBrowserWorker,n as openPdfInNodeWorker}from"./workerClient-DYXe40UZ.js";
