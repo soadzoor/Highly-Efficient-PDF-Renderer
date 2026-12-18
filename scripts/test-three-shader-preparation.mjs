@@ -10,7 +10,7 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
 } });
 
 try {
-  const { compileThreeMaterialRoots } = await import("../src/threeShaderPreparation.ts");
+  const { compileThreeMaterialRoots, setThreeWebGLProgramRetention } = await import("../src/threeShaderPreparation.ts");
   const { ThreePaintCompositor } = await import("../src/threePaintCompositor.ts");
   const webGpu = await import("../src/threeWebGpuBackend.ts");
   const owner = new THREE.Scene(), root = new THREE.Group();
@@ -108,6 +108,43 @@ try {
   } }, camera, [root]), error => error === compilationError);
   assert.equal(failedScene.children.length, 0, "failed compilation also releases temporary meshes");
   assert.equal(disposals, 0);
+
+  // Two overlapping warm-ups can finish in either order. Only one material
+  // per shader variant should survive, with no reference to the paint uniforms.
+  secondMaterial.defines = { TEST_VARIANT: 1 };
+  const releases = [], liveOwners = new Set();
+  const webGlHost = { isWebGLRenderer: true, compileAsync(scene) {
+    const owners = scene.children.map(mesh => mesh.material).filter(item => item !== material && item !== secondMaterial);
+    assert.equal(owners.length, 2, "layouts share a program, distinct shader defines get separate owners");
+    for (const owner of owners) {
+      assert.deepEqual(owner.uniforms, {});
+      liveOwners.add(owner);
+      owner.addEventListener("dispose", () => liveOwners.delete(owner));
+    }
+    return new Promise(resolve => releases.push(resolve));
+  } };
+  setThreeWebGLProgramRetention(webGlHost, true);
+  const first = compileThreeMaterialRoots(webGlHost, camera, [root]);
+  const second = compileThreeMaterialRoots(webGlHost, camera, [root]);
+  releases[1](); await second;
+  releases[0](); await first;
+  assert.equal(liveOwners.size, 2);
+  setThreeWebGLProgramRetention(webGlHost, false);
+  assert.equal(liveOwners.size, 0);
+  setThreeWebGLProgramRetention(webGlHost, true);
+  const interrupted = compileThreeMaterialRoots(webGlHost, camera, [root]);
+  setThreeWebGLProgramRetention(webGlHost, false);
+  releases[2](); await interrupted;
+  assert.equal(liveOwners.size, 0, "a late completion cannot undo explicit cleanup");
+  setThreeWebGLProgramRetention(webGlHost, true);
+  const cancelledWarmUp = new AbortController();
+  const pendingOwners = compileThreeMaterialRoots(webGlHost, camera, [root], { signal: cancelledWarmUp.signal });
+  cancelledWarmUp.abort(abortReason);
+  releases[3]();
+  await assert.rejects(pendingOwners, error => error === abortReason);
+  assert.equal(liveOwners.size, 0, "an aborted warm-up releases its pending materials");
+  setThreeWebGLProgramRetention(webGlHost, false);
+  assert.equal(disposals, 0, "cache cleanup preserves all live document resources");
 
   for (const backend of ["webgl", "webgpu"]) {
     const compositor = new ThreePaintCompositor(backend, webGpu);

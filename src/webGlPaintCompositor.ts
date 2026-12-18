@@ -84,9 +84,8 @@ export class WebGlPaintCompositor implements ScenePaintCompositorAdapter<Surface
   get paintPlanReused(): boolean { return this.paintPlan.reused; }
   get paintPlanOperations(): number { return this.paintPlan.operations; }
 
-  constructor(gl: WebGL2RenderingContext, onDraw?: () => void) {
-    this.gl = gl;
-    this.onDraw = onDraw;
+  private createProgram(): WebGLProgram {
+    const gl = this.gl;
     const vertex = this.shader(gl.VERTEX_SHADER, PDF_COMPOSITE_VERTEX_GLSL);
     const fragment = this.shader(gl.FRAGMENT_SHADER, PDF_COMPOSITE_FRAGMENT_GLSL);
     const program = gl.createProgram();
@@ -96,7 +95,13 @@ export class WebGlPaintCompositor implements ScenePaintCompositorAdapter<Surface
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
       const reason = gl.getProgramInfoLog(program); gl.deleteProgram(program); throw new Error(`PDF compositor: ${reason}`);
     }
-    this.program = program;
+    return program;
+  }
+
+  constructor(gl: WebGL2RenderingContext, onDraw?: () => void, retainedProgram?: WebGLProgram | null) {
+    this.gl = gl;
+    this.onDraw = onDraw;
+    const program = this.program = retainedProgram ?? this.createProgram();
     // Every composite pass binds the same uniforms. Resolving their locations
     // once keeps a page with hundreds of passes off the synchronous GL queries.
     this.uniforms = Object.fromEntries(SAMPLER_NAMES.concat(["uTransfer", "uParams", "uExtra", "uMaskBackdrop"])
@@ -285,12 +290,16 @@ export class WebGlPaintCompositor implements ScenePaintCompositorAdapter<Surface
     if (operation.blend) gl.disable(gl.BLEND);
     this.onDraw?.();
   }
-  dispose(): void {
+  /** Optionally transfer the linked program back to the renderer. */
+  dispose(retainProgram = false): WebGLProgram | null {
     this.paintPlan.clear();
     this.releaseSurfaces();
     for (const texture of this.transfers.values()) this.gl.deleteTexture(texture);
     this.transfers.clear(); this.gl.deleteTexture(this.zero); this.gl.deleteTexture(this.one);
-    this.gl.deleteVertexArray(this.vao); this.gl.deleteProgram(this.program);
+    this.gl.deleteVertexArray(this.vao);
+    if (retainProgram) return this.program;
+    this.gl.deleteProgram(this.program);
+    return null;
   }
   private constant(pixel: Uint8Array): WebGLTexture {
     const gl = this.gl, texture = gl.createTexture()!;

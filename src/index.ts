@@ -242,6 +242,8 @@ async function prepareThreePdfObject(
 }
 
 export { createCanvasInteractionController };
+export { setThreeWebGLProgramRetention } from "./threeShaderPreparation";
+export { setThreeWebGPUPipelineRetention } from "./threeWebGpuPipelines";
 
 export {
   CORE_STROKE_VERTEX_SHADER_SOURCE,

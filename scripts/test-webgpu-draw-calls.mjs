@@ -217,6 +217,42 @@ try {
     assert(animationUniform.destroyed, "disposing a viewer releases its animation uniform");
   }
 
+  {
+    const { renderer, device, frame } = create();
+    renderer.rasterLayerResources = [];
+    const drawDocument = () => {
+      renderer.setScene({ ...createEmptyVectorScene(), fillPathCount: 2,
+        fillPathMetaA: new Float32Array(8), fillPathMetaB: new Float32Array(8), fillPathMetaC: new Float32Array(8),
+        drawRuns: [{ kind: "fill", first: 0, count: 2 }],
+        paintGraph: { roots: [{ kind: "group", isolated: true, knockout: false, alpha: 0.5,
+          blendMode: "Multiply", children: [{ kind: "draw", runIndex: 0 }] }] } });
+      renderer.setPrimitiveHighlights({ count: 1, selectionCount: 1, clipPaths: [], segments: new Float32Array(8) });
+      frame();
+      return [renderer.paintCompositor.pipelines.normal, renderer.paintCompositor.pipelines.blend, renderer.primitiveHighlights.pipeline];
+    };
+    const initial = drawDocument();
+    const second = drawDocument();
+    assert(second.every((pipeline, index) => pipeline !== initial[index]), "optional WebGPU pipelines default to off");
+    const { camera, clips, segments } = renderer.primitiveHighlights;
+    const { zero, one, uniforms } = renderer.paintCompositor;
+    const buffers = [...uniforms, camera, clips, segments, zero.texture, one.texture];
+    renderer.setProgramRetention(true);
+    renderer.setPrimitiveHighlights(null);
+    renderer.setScene(createEmptyVectorScene());
+    assert(buffers.every(buffer => buffer.destroyed), "caching releases the document's GPU buffers and textures");
+    const shaderCount = device.shaders.length;
+    const reused = drawDocument();
+    assert(reused.every((pipeline, index) => pipeline === second[index]));
+    assert.equal(device.shaders.length, shaderCount, "a different document with matching pipelines needs no new modules");
+    renderer.setProgramRetention(false);
+    frame();
+    assert(drawDocument().every((pipeline, index) => pipeline !== reused[index]), "disabled caching restores per-scene lifetimes");
+    renderer.setProgramRetention(true);
+    renderer.setScene(createEmptyVectorScene());
+    renderer.dispose();
+    assert.equal(renderer.retainedPipelines, null);
+  }
+
   for (const blendMode of ["Normal", "Multiply"]) {
     const { renderer, device, frame } = create();
     renderer.scene.drawRuns = [{ kind: "fill", first: 0, count: 5 }];

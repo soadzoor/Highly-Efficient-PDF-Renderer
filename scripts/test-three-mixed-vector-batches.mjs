@@ -13,6 +13,7 @@ try {
   const { ThreeMaterialFillLayer } = await import("../src/threeMaterialFillLayer.ts");
   const { ThreeMaterialStrokeLayer } = await import("../src/threeMaterialStrokeLayer.ts");
   const { ThreeMixedVectorLayer } = await import("../src/threeMixedVectorLayer.ts");
+  const { setThreeWebGLProgramRetention } = await import("../src/threeShaderPreparation.ts");
   const { threeVectorDrawRunsOf } = await import("../src/threeVectorDrawRuns.ts");
   const { ThreeVectorDrawPlan } = await import("../src/threeVectorDrawPlan.ts");
   const { ThreeVectorLodStrokeLayer } = await import("../src/vectorStrokeLod.ts");
@@ -236,7 +237,10 @@ try {
   const pagesScene = composeVectorScenesInGrid([sceneOf(2), sceneOf(2)], 2);
   const table = new ThreePageTransforms(new ScenePageViews(pagesScene));
   const pages = layers(pagesScene, { pageTransforms: table });
-  pages.mixed.update(pages.roots, { getContext: () => mockGl(undefined, { vertex: 13, fragment: 3, combined: 16 }) }, camera);
+  const pageGl = mockGl(undefined, { vertex: 13, fragment: 3, combined: 16 });
+  const pageHost = { isWebGLRenderer: true, getContext: () => pageGl };
+  setThreeWebGLProgramRetention(pageHost, true);
+  pages.mixed.update(pages.roots, pageHost, camera);
   assert.equal(pages.mixed.group.visible, true, "page batching needs only thirteen vertex texture units");
   const pageMesh = pages.mixed.group.children[0], pageAttribute = pageMesh.geometry.getAttribute("aPageIndex");
   assert.deepEqual(Array.from({ length: pageMesh.geometry.instanceCount }, (_, i) => pageAttribute.getX(i)),
@@ -244,6 +248,49 @@ try {
   assert.equal(pageMesh.material.uniforms.uPageMatrices.value, table.matrices);
   assert.match(pageMesh.material.vertexShader, /return int\(aPageIndex\)/);
   pages.dispose(); table.dispose();
+
+  const first = layers(sceneOf());
+  first.mixed.update(first.roots, pageHost, camera);
+  assert.equal(pageGl.links, 2, "page and ordinary projections require separate probes on the same context");
+  first.dispose();
+  const reopened = layers(sceneOf());
+  reopened.mixed.update(reopened.roots, pageHost, camera);
+  assert.equal(pageGl.links, 2, "a new document reuses the successful probe after disposal");
+  assert(reopened.mixed.group.visible);
+  const otherGl = mockGl(), otherHost = { isWebGLRenderer: true, getContext: () => otherGl };
+  setThreeWebGLProgramRetention(otherHost, true);
+  reopened.refresh(); reopened.mixed.update(reopened.roots, otherHost, camera);
+  assert.equal(otherGl.links, 1, "moving a prepared layer to a new context probes it independently");
+  otherGl.canvas.dispatchEvent(new Event("webglcontextlost"));
+  otherGl.isContextLost = () => true;
+  reopened.refresh(); reopened.mixed.update(reopened.roots, otherHost, camera);
+  assert.equal(activeSources(reopened).length, 8, "context loss restores ordinary draws while waiting for recovery");
+  otherGl.isContextLost = () => false;
+  reopened.refresh(); reopened.mixed.update(reopened.roots, otherHost, camera);
+  assert.equal(otherGl.links, 2, "a restored context revalidates even a previously prepared layer");
+  assert(reopened.mixed.group.visible);
+  assert.equal(otherGl.live.size, 0);
+  reopened.dispose();
+  setThreeWebGLProgramRetention(otherHost, false);
+
+  function openAndClose(renderer) {
+    const drawing = layers(sceneOf());
+    drawing.mixed.update(drawing.roots, renderer, camera);
+    assert(drawing.mixed.group.visible);
+    drawing.dispose();
+  }
+  const separateHost = { ...pageHost };
+  openAndClose(separateHost);
+  openAndClose(separateHost);
+  assert.equal(pageGl.links, 4, "a renderer sharing the context probes each document by default");
+  setThreeWebGLProgramRetention(pageHost, false);
+  openAndClose(pageHost);
+  assert.equal(pageGl.links, 5, "disabling retention stops sharing probes");
+  setThreeWebGLProgramRetention(pageHost, true);
+  openAndClose(pageHost);
+  openAndClose(pageHost);
+  assert.equal(pageGl.links, 6, "re-enabling starts with a fresh cache");
+  setThreeWebGLProgramRetention(pageHost, false);
 
   const lodScene = sceneOf(800);
   for (let i = 0; i < 800; i++) {
@@ -283,14 +330,28 @@ try {
   // Optional GL failures preserve ordinary draws and clean every probe resource.
   for (const failure of ["caps", "vertex", "fragment", "link"]) {
     const fallback = layers(sceneOf()), bad = mockGl(failure), warnings = [], originalWarn = console.warn;
+    const failedHost = { isWebGLRenderer: true, getContext: () => bad };
+    setThreeWebGLProgramRetention(failedHost, true);
     console.warn = (...args) => warnings.push(args);
     try {
-      fallback.mixed.update(fallback.roots, { getContext: () => bad }, camera);
-      fallback.mixed.update(fallback.roots, { getContext: () => bad }, camera);
+      fallback.mixed.update(fallback.roots, failedHost, camera);
+      fallback.mixed.update(fallback.roots, failedHost, camera);
       assert.equal(fallback.mixed.group.visible, false);
       assert.equal(activeSources(fallback).length, 8, `${failure} falls back to ordinary source geometry`);
       assert.equal(warnings.length, 1); assert.equal(bad.live.size, 0, "all optional probe resources are freed");
-    } finally { console.warn = originalWarn; fallback.dispose(); }
+      if (failure === "link") {
+        bad.getProgramParameter = () => true;
+        const retry = layers(sceneOf());
+        retry.mixed.update(retry.roots, failedHost, camera);
+        assert.equal(bad.links, 2, "a failed link is retried by the next document");
+        assert(retry.mixed.group.visible);
+        retry.dispose();
+      }
+    } finally {
+      console.warn = originalWarn;
+      setThreeWebGLProgramRetention(failedHost, false);
+      fallback.dispose();
+    }
   }
 
   const gpu = layers(sceneOf(), { materialBackend: "webgpu", webGpu });
@@ -494,7 +555,7 @@ try {
 
 function mockGl(failure, limits = {}) {
   const live = new Set();
-  return { live, links: 0, VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+  return { canvas: new EventTarget(), live, links: 0, VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
     MAX_VERTEX_TEXTURE_IMAGE_UNITS: 5, MAX_TEXTURE_IMAGE_UNITS: 6, MAX_COMBINED_TEXTURE_IMAGE_UNITS: 7, MAX_VARYING_VECTORS: 8,
     getParameter: key => failure === "caps" ? 0 : ({ 5: limits.vertex, 6: limits.fragment,
       7: limits.combined, 8: limits.varyings ?? 16 })[key] ?? 32,

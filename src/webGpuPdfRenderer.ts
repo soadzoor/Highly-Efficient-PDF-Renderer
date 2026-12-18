@@ -1461,6 +1461,9 @@ export class WebGpuPdfRenderer {
   private scene: VectorScene | null = null;
   private readonly rasterLayerUpdates = new Map<number, RasterLayer>();
   private paintCompositor: WebGpuPaintCompositor | null = null;
+  // The device and presentation format are fixed for this renderer. Retain
+  // only the optional pipelines, never the scene's bind groups or resources.
+  private retainedPipelines: { compositor?: WebGpuPaintCompositor["pipelines"]; highlights?: any } | null = null;
   private paintViewportWidth = 1;
   /** Camera the paint pass was encoded with, for projecting composite rectangles. */
   private paintCameraCenterX = 0;
@@ -2375,16 +2378,27 @@ export class WebGpuPdfRenderer {
     this.requestFrame();
   }
 
+  setProgramRetention(enabled: boolean): void {
+    if (enabled) this.retainedPipelines ??= {};
+    else this.retainedPipelines = null;
+  }
+
+  private releasePrimitiveHighlights(): void {
+    if (!this.primitiveHighlights) return;
+    if (this.retainedPipelines) this.retainedPipelines.highlights = this.primitiveHighlights.pipeline;
+    this.primitiveHighlights.dispose();
+    this.primitiveHighlights = null;
+  }
+
   setPrimitiveHighlights(highlights: PrimitiveHighlightSet | null): void {
     if (this.isDisposed) return;
     if (!highlights?.count) {
-      this.primitiveHighlights?.dispose();
-      this.primitiveHighlights = null;
+      this.releasePrimitiveHighlights();
       this.requestFrame();
       return;
     }
     if (!this.primitiveHighlights) {
-      this.primitiveHighlights = new WebGpuPrimitiveHighlights(this.gpuDevice, this.presentationFormat);
+      this.primitiveHighlights = new WebGpuPrimitiveHighlights(this.gpuDevice, this.presentationFormat, this.retainedPipelines?.highlights);
     }
     this.primitiveHighlights?.set(highlights);
     this.requestFrame();
@@ -2711,11 +2725,11 @@ export class WebGpuPdfRenderer {
         this.rasterResolutionSources = null;
       }
       this.rasterLayerUpdates.clear();
+      if (this.retainedPipelines && this.paintCompositor) this.retainedPipelines.compositor = this.paintCompositor.pipelines;
       this.paintCompositor?.dispose(); this.paintCompositor = null;
       this.optionalContentVisibility = createDefaultOptionalContentSnapshot(scene);
       this.primitiveColors = null;
-      this.primitiveHighlights?.dispose();
-      this.primitiveHighlights = null;
+      this.releasePrimitiveHighlights();
       this.primitiveGradientColors?.dispose();
       this.primitiveGradientColors = null;
     }
@@ -3339,6 +3353,7 @@ export class WebGpuPdfRenderer {
   }
 
   dispose(): void {
+    this.retainedPipelines = null;
     this.paintCompositor?.dispose(); this.paintCompositor = null;
     this.fillCoverageMetadata = null;
     this.fillDrawData = null;
@@ -4384,7 +4399,7 @@ export class WebGpuPdfRenderer {
     };
     if (paintVisibility.requiresCompositing) {
       this.paintCompositor ??= new WebGpuPaintCompositor(this.gpuDevice, this.presentationFormat,
-        () => { this.frameDrawCalls += 1; });
+        () => { this.frameDrawCalls += 1; }, this.retainedPipelines?.compositor);
       const parentPass = pass;
       try {
         const colorBatchingEnabled = plan?.colorBatchingEnabled ?? false;

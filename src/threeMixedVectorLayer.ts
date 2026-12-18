@@ -9,7 +9,7 @@ import { normalizeThreeRawShaderSource, normalizeThreeStrokeRawFragmentShaderSou
 import { pdfShapeCoverageGlsl } from "./pdfShapeCoverage";
 import { MIXED_VECTOR_VERTEX_SHADER_SOURCE, MIXED_VECTOR_FRAGMENT_SHADER_SOURCE,
   MIXED_VECTOR_VARYING_VECTORS } from "./nativeWebGlMixedVectorShaders";
-import type { ThreeShaderCompileHost } from "./threeShaderPreparation";
+import { retainedMixedVectorProbes, type ThreeShaderCompileHost } from "./threeShaderPreparation";
 import { compileThreeMixedVectorRoots } from "./threeMixedVectorPreparation";
 import { getThreeRenderPerformance } from "./threeRenderPerformance";
 import type { ThreeWebGpuMixedVectorMaterialState } from "./threeWebGpuMixedVectorMaterial";
@@ -84,6 +84,7 @@ export class ThreeMixedVectorLayer {
   /** Ordinary batches drawn only through this layer, which skip writing their own IDs. */
   private deferredOwners = new Set<ThreeVectorDrawRuns>();
   private ready = false;
+  private preparedContext?: object;
   private failed = false;
   private disposed = false;
   private preparing: Promise<void> | null = null;
@@ -181,7 +182,7 @@ export class ThreeMixedVectorLayer {
       }
       this.syncMaterialState();
       this.syncUniforms();
-      if (!this.ready) this.prepare(host, camera);
+      this.prepare(host, camera);
       if (!this.ready) return false;
       // Ending a deferral rewrites the owner's batches and shows them again, so
       // nothing that may update source batches can follow suppress().
@@ -428,6 +429,10 @@ export class ThreeMixedVectorLayer {
     if (this.options.materialBackend === "webgl") {
       const gl = host.getContext?.() as WebGL2RenderingContext | null;
       if (!gl?.createShader) throw new Error("A WebGL 2 context is required to prepare mixed vector shaders.");
+      const context = webGlContextLifetime(gl);
+      if (this.ready && this.preparedContext === context) return;
+      this.ready = false;
+      if (gl.isContextLost?.()) return;
       const pages = !!this.options.stroke.getMixedVectorResources().pageBinding;
       if (gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) < (pages ? 13 : 11) ||
           gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 3 ||
@@ -435,9 +440,10 @@ export class ThreeMixedVectorLayer {
           gl.getParameter(gl.MAX_VARYING_VECTORS) < MIXED_VECTOR_VARYING_VECTORS) {
         throw new Error("The context cannot bind the mixed vector shader's textures and varyings.");
       }
-      probeRawMaterial(gl, this.material as THREE.RawShaderMaterial);
+      probeRawMaterial(gl, this.material as THREE.RawShaderMaterial, retainedMixedVectorProbes(host, context));
+      this.preparedContext = context;
       this.ready = true;
-    } else if (!this.preparing) {
+    } else if (!this.ready && !this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");
       this.preparing = compileThreeMixedVectorRoots(host, camera, [this.group], this.preparationAbort.signal).then(() => {
         if (this.disposed || this.failed) return;
@@ -545,16 +551,33 @@ function ancestorGroupOrder(object: THREE.Object3D): number {
   return 0;
 }
 
+const contextLifetimes = new WeakMap<WebGL2RenderingContext, object>();
+
+/** A restored canvas can return the same context object with new capabilities. */
+function webGlContextLifetime(gl: WebGL2RenderingContext): object {
+  let lifetime = contextLifetimes.get(gl);
+  if (!lifetime) {
+    lifetime = {};
+    contextLifetimes.set(gl, lifetime);
+    gl.canvas?.addEventListener?.("webglcontextlost", () => contextLifetimes.delete(gl), { once: true });
+  }
+  return lifetime;
+}
+
 /** Link an optional raw program before replacing any ordinary source mesh. */
-function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial): void {
+function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderMaterial, probes?: Set<string>): void {
+  const prefix = "#version 300 es\n#define HEPR_SPLIT_STROKE_STORE\n";
+  const vertex = prefix + material.vertexShader, fragment = prefix + material.fragmentShader;
+  const key = probes ? `${vertex}\u0000${fragment}` : "";
+  if (probes?.has(key)) return;
   const shaders: WebGLShader[] = [];
   let program: WebGLProgram | null = null;
   try {
-    for (const [kind, source] of [[gl.VERTEX_SHADER, material.vertexShader], [gl.FRAGMENT_SHADER, material.fragmentShader]] as const) {
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
       const shader = gl.createShader(kind);
       if (!shader) throw new Error("Unable to create optional mixed vector shader.");
       shaders.push(shader);
-      gl.shaderSource(shader, `#version 300 es\n#define HEPR_SPLIT_STROKE_STORE\n${source}`);
+      gl.shaderSource(shader, source);
       gl.compileShader(shader);
       if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "Mixed vector shader compilation failed.");
     }
@@ -563,6 +586,7 @@ function probeRawMaterial(gl: WebGL2RenderingContext, material: THREE.RawShaderM
     for (const shader of shaders) gl.attachShader(program, shader);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "Mixed vector shader linking failed.");
+    probes?.add(key);
   } finally {
     if (program) gl.deleteProgram(program);
     for (const shader of shaders) gl.deleteShader(shader);

@@ -720,6 +720,7 @@ async function testScanCompressionPreferences() {
     readerNavigationSource: null, readerNavigationScene: null, reader: threeReaderMock(),
     getReaderPageRects: () => new Float32Array(), syncPageCameraControls: noop,
     ocrTextCheckboxElement: { checked: false }, pageStreamingCheckboxElement: { checked: false },
+    shaderCacheCheckboxElement: { checked: false },
     readMinimumStrokeWidthValue, minimumStrokeWidthInputElement: { value: "0" },
     compressScansCheckboxElement: { checked: true }, openButtonElement: {}, fileInputElement: {},
     exampleDropdown: { setDisabled: noop }, pageLayoutButtons: [],
@@ -1801,7 +1802,11 @@ async function testThreeBackendReplacement() {
       readThreeObjectOptions: () => ({ vectorLod: "auto", textLod: "auto", ocrTextOnly: reparseSource }),
       captureCameraSnapshot: () => ({ position: {}, quaternion: {}, up: {} }), restoreCameraSnapshot: noop,
       camera: { clone: () => ({ position: cameraPart, quaternion: cameraPart, up: cameraPart, updateMatrixWorld: noop, updateProjectionMatrix: noop }) },
-      THREE: { Scene: class { add(object) { this.object = object; } remove(object) { assert.equal(this.object, object); this.object = null; } } },
+      THREE: { WebGLRenderer: class {}, Scene: class { add(object) { this.object = object; } remove(object) { assert.equal(this.object, object); this.object = null; } } },
+      setThreeWebGPUPipelineRetention: (target, enabled) => {
+        assert.equal(target, stagedRenderer);
+        assert.equal(enabled, false);
+      },
       resetVectorStrokeLodBuildTiming: noop, consumeVectorStrokeLodBuildTiming: () => timing,
       hasStoredVectorStrokeLod: () => false,
       reserveVectorStrokeLodRuntime: async (sceneData) => {
@@ -1910,7 +1915,7 @@ async function testThreeBackendReplacement() {
     Object.assign(host, { pdfEditor: null, discardNativeEditor: () => true, discardThreeEditor: () => true });
   createViewerContext(host);
     for (const name of [
-      "reloadSourceWithBackend", "replacePdfObject", "releasePdfObject", "disposeCurrentObject",
+      "reloadSourceWithBackend", "replacePdfObject", "releasePdfObject", "disposeCurrentObject", "disposeThreeRenderer",
       "preparePageLayoutReplacement", "resetPageLayout", "syncPageLayoutControls"
     ]) {
       vm.runInContext(sourceFunction(source, name), host);

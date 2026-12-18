@@ -196,6 +196,45 @@ try {
   assert(units.textureUnits.length > 0);
   assert(units.textureUnits.every(unit => unit >= 19 && unit <= 25),
     `compositor textures bind only on units 19-25, not ${[...new Set(units.textureUnits)].join(",")}`);
+
+  // Retaining the two optional programs must still release the PDF's surfaces,
+  // transfer tables and highlight geometry on a scene change.
+  const mock = mockGl(32);
+  const renderer = new WebGlPdfRenderer({ width: 100, height: 90, getContext: () => mock.gl });
+  renderer.setExternalFrameDriver(true);
+  const drawDocument = () => {
+    renderer.setScene({ ...createEmptyVectorScene(), ...masked, fillPathCount: 2,
+      fillPathMetaA: new Float32Array(8), fillPathMetaB: new Float32Array(8), fillPathMetaC: new Float32Array(8) });
+    renderer.drawSourceOrderedContent(100, 90, 50, 45, 1);
+    renderer.setPrimitiveHighlights({ segments: new Float32Array(8), clipPaths: [], count: 1, selectionCount: 1 });
+    return [renderer.paintCompositor.program, renderer.primitiveHighlights.program];
+  };
+  const deleted = resource => mock.calls.filter(([name, value]) => name.startsWith("delete") && value === resource).length;
+  const initial = drawDocument();
+  renderer.setScene(createEmptyVectorScene());
+  assert.deepEqual(initial.map(deleted), [1, 1], "the default releases both programs");
+  renderer.setProgramRetention(true);
+  const retained = drawDocument();
+  const resources = [renderer.primitiveHighlights.buffer, renderer.primitiveHighlights.clips,
+    ...renderer.paintCompositor.transfers.values(), ...Array.from(renderer.paintCompositor.all, surface => surface.texture)];
+  renderer.setPrimitiveHighlights(null);
+  renderer.setScene(createEmptyVectorScene());
+  assert(resources.every(resource => deleted(resource) === 1));
+  assert.deepEqual(retained.map(deleted), [0, 0]);
+  mock.clear();
+  assert.deepEqual(drawDocument(), retained);
+  assert(!mock.calls.some(([name]) => name === "linkProgram"), "both programs are reused without relinking");
+  renderer.setProgramRetention(false);
+  assert.deepEqual(retained.map(deleted), [0, 0], "disabling keeps programs needed by the displayed scene");
+  renderer.setProgramRetention(true);
+  renderer.setScene(createEmptyVectorScene());
+  renderer.setProgramRetention(false);
+  assert.deepEqual(retained.map(deleted), [1, 1], "disabling releases idle programs immediately");
+  renderer.setProgramRetention(true);
+  const last = drawDocument();
+  renderer.setScene(createEmptyVectorScene());
+  renderer.dispose();
+  assert.deepEqual(last.map(deleted), [1, 1], "teardown releases the cache");
   console.log("WebGL ordered state: texture/VAO reuse, paint replay, native compositor query avoidance and shared state restoration passed");
 } finally { hooks.deregister(); }
 
@@ -216,6 +255,7 @@ function mockGl(capacity) {
         calls.push([name, ...args]);
         if (name.startsWith("create")) return { id: ++nextId };
         if (name === "getParameter") return args[0] === 1 ? capacity : 4096;
+        if (name === "checkFramebufferStatus") return gl.FRAMEBUFFER_COMPLETE;
         if (name === "getShaderParameter" || name === "getProgramParameter") return true;
         if (name === "getUniformLocation") return { program: args[0], name: args[1] };
         if (name === "useProgram") { program = args[0]; if (!uniforms.has(program)) uniforms.set(program, new Map()); }

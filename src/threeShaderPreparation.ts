@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { observeThreeWebGpuWarmup } from "./threeWebGpuPipelines";
 
 export interface ThreeShaderCompileHost {
   compileAsync?: (scene: THREE.Object3D, camera: THREE.Camera, targetScene?: THREE.Scene | null) => Promise<unknown>;
@@ -7,6 +8,74 @@ export interface ThreeShaderCompileHost {
 export interface ThreeShaderCompileOptions {
   signal?: AbortSignal;
   targetScene?: THREE.Scene;
+  verifyMixedPipelines?: boolean;
+}
+
+type ProgramMaterials = Map<string, THREE.Material>;
+interface WebGLProgramRetention {
+  materials: ProgramMaterials;
+  probes: WeakMap<object, Set<string>>;
+}
+const retainedPrograms = new WeakMap<ThreeShaderCompileHost, WebGLProgramRetention>();
+
+/**
+ * Reuse successful mixed-vector checks and programs warmed by compileForThreeRenderer
+ * across documents. Opt in once per renderer. Pass false before renderer.dispose().
+ */
+export function setThreeWebGLProgramRetention(renderer: THREE.WebGLRenderer, enabled: boolean): void {
+  if (!("isWebGLRenderer" in renderer) || renderer.isWebGLRenderer !== true) return;
+  const retained = retainedPrograms.get(renderer);
+  if (enabled) {
+    if (!retained) retainedPrograms.set(renderer, { materials: new Map(), probes: new WeakMap() });
+  } else if (retained) {
+    retainedPrograms.delete(renderer);
+    for (const material of retained.materials.values()) material.dispose();
+  }
+}
+
+export function retainedMixedVectorProbes(host: ThreeShaderCompileHost, contextLifetime: object): Set<string> | undefined {
+  const retained = retainedPrograms.get(host);
+  if (!retained) return;
+  let probes = retained.probes.get(contextLifetime);
+  if (!probes) retained.probes.set(contextLifetime, probes = new Set());
+  return probes;
+}
+
+/**
+ * Three releases a program and its shader stages with their last material.
+ * Give each HEPR variant a second owner in the same compile pass. Construct it
+ * from shader inputs only: cloning a paint also clones its texture uniforms.
+ */
+function addProgramMaterials(scene: THREE.Object3D, retained: ProgramMaterials, pending: ProgramMaterials): void {
+  const seen = new Set<string>();
+  for (const object of scene.children.slice()) {
+    const { material, geometry } = object as THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
+    if (material.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile ||
+        material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey) continue;
+    const shader = material instanceof THREE.ShaderMaterial ? material : null;
+    // The invisible page depth mesh is the only built-in material needed by the paints.
+    if (!shader && !(material instanceof THREE.MeshBasicMaterial && !material.colorWrite && !material.map)) continue;
+    const state = { side: material.side, blending: material.blending, transparent: material.transparent,
+      toneMapped: material.toneMapped };
+    const raw = shader instanceof THREE.RawShaderMaterial;
+    const key = JSON.stringify([material.type, raw ? null : state, shader?.glslVersion, shader?.defines]) +
+      (shader ? `\u0000${shader.vertexShader}\u0000${shader.fragmentShader}` : "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let owner = retained.get(key);
+    if (!owner) {
+      if (shader) {
+        const Material = raw ? THREE.RawShaderMaterial : THREE.ShaderMaterial;
+        owner = new Material({ ...state, glslVersion: shader.glslVersion, defines: { ...shader.defines },
+          vertexShader: shader.vertexShader, fragmentShader: shader.fragmentShader });
+      } else {
+        owner = new THREE.MeshBasicMaterial({ ...state, colorWrite: false });
+      }
+      pending.set(key, owner);
+    }
+    // Resubmitting an existing owner also acquires a fresh program after context restoration.
+    scene.add(new THREE.Mesh(geometry, owner));
+  }
 }
 
 /**
@@ -39,8 +108,12 @@ export async function compileThreeMaterialRoots(host: ThreeShaderCompileHost, ca
       scene.add(mesh);
     }
   });
-  if (!scene.children.length) return;
+  if (!scene.children.length && !options.verifyMixedPipelines) return;
+  const retained = retainedPrograms.get(host);
+  const pending = retained && new Map<string, THREE.Material>();
+  const pipelines = observeThreeWebGpuWarmup(host, scene.children, options.verifyMixedPipelines === true);
   try {
+    if (retained && pending) addProgramMaterials(scene, retained.materials, pending);
     // Keep the receiver: both renderer implementations read their own state.
     // WebGL queues links without uniform discovery; WebGPU also prepares the
     // bindings and geometry that its pipeline compilation requires.
@@ -48,10 +121,21 @@ export async function compileThreeMaterialRoots(host: ThreeShaderCompileHost, ca
     // aborted caller can dispose the document or the renderer underneath it.
     await host.compileAsync(scene, camera, options.targetScene);
     options.signal?.throwIfAborted();
+    pipelines?.complete();
+    // Another warm-up may have finished, or the host may have disabled retention.
+    if (retained && pending && retainedPrograms.get(host) === retained) {
+      for (const [key, material] of pending) {
+        if (retained.materials.has(key)) continue;
+        retained.materials.set(key, material);
+        pending.delete(key);
+      }
+    }
   } catch (error) {
     if (options.signal?.aborted) throw options.signal.reason;
     throw error;
   } finally {
+    pipelines?.release();
+    if (pending) for (const material of pending.values()) material.dispose();
     // Do not dispose the stand-ins: on WebGPU that would evict the pipelines
     // just compiled. Their borrowed materials release the host's caches later.
     scene.clear();
