@@ -39,9 +39,9 @@ export async function checkBundlerSizes(fixture, consumerConfig) {
     const gzip = initial.reduce((sum, chunk) => sum + gzipSync(chunk.code).length, 0);
     if (["createThreePdfObject", "pdfObjectGenerator"].includes(symbol)) {
       for (const module of modules) {
-        // These synchronous host adapters support shared render hooks without
-        // importing WebGPU materials or Three's node graph.
-        const hostAdapter = /\/threeWebGpu(?:SubmissionBatch|UniformUpdates)\.js$/.test(module);
+        // Shared render and shader warm-up hooks use these host adapters.
+        // They inspect the renderer without loading WebGPU materials or Three's node graph.
+        const hostAdapter = /\/threeWebGpu(?:SubmissionBatch|UniformUpdates|Pipelines)\.js$/.test(module);
         assert(hostAdapter || !/\/(?:webGlPdfRenderer|webGpuPdfRenderer|threeWebGpu[^/]*|hepWriter|hepBuilderRuntime|hepContainerWriter|pdfSession)\.js$/.test(module),
           `${symbol} eagerly includes an optional implementation: ${module}`);
       }

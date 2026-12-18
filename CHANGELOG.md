@@ -149,8 +149,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   support customizable selects (`appearance: base-select`) draw the list in the page,
   styled like the toolbar. Other browsers keep their native list, where an
   option's cursor cannot be styled.
-- Make the opt-in `test:conversion` and `test:browser` suites pass again; three
-  of their checks had gone stale. JPEG 2000 storage took the last free
+- Update stale checks in the package, conversion and browser suites. The
+  bundler check now recognizes the Three.js pipeline observer as a host
+  adapter while still rejecting eager imports of WebGPU materials and
+  Three's node graph. JPEG 2000 storage took the last free
   raster-layer flag bit, so the corrupt-HEP case now sets two storage kinds at
   once. A miscounted raster manifest now keeps its per-layer interpolation
   string the same length, so the table-count check rejects it. Three.js fill
