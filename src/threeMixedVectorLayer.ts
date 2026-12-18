@@ -84,7 +84,8 @@ export class ThreeMixedVectorLayer {
   /** Ordinary batches drawn only through this layer, which skip writing their own IDs. */
   private deferredOwners = new Set<ThreeVectorDrawRuns>();
   private ready = false;
-  private preparedContext?: object;
+  /** WebGL context lifetimes whose probe succeeded; one layer may draw in several renderers. */
+  private preparedContexts = new WeakSet<object>();
   private failed = false;
   private disposed = false;
   private preparing: Promise<void> | null = null;
@@ -430,8 +431,8 @@ export class ThreeMixedVectorLayer {
       const gl = host.getContext?.() as WebGL2RenderingContext | null;
       if (!gl?.createShader) throw new Error("A WebGL 2 context is required to prepare mixed vector shaders.");
       const context = webGlContextLifetime(gl);
-      if (this.ready && this.preparedContext === context) return;
-      this.ready = false;
+      this.ready = this.preparedContexts.has(context);
+      if (this.ready) return;
       if (gl.isContextLost?.()) return;
       const pages = !!this.options.stroke.getMixedVectorResources().pageBinding;
       if (gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) < (pages ? 13 : 11) ||
@@ -441,7 +442,7 @@ export class ThreeMixedVectorLayer {
         throw new Error("The context cannot bind the mixed vector shader's textures and varyings.");
       }
       probeRawMaterial(gl, this.material as THREE.RawShaderMaterial, retainedMixedVectorProbes(host, context));
-      this.preparedContext = context;
+      this.preparedContexts.add(context);
       this.ready = true;
     } else if (!this.ready && !this.preparing) {
       if (!host.compileAsync) throw new Error("The host cannot prepare optional WebGPU materials.");

@@ -16,6 +16,13 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   checks. The API guide covers warm-up, opt-in caching and cleanup.
   Reported in #18 by @Benoitkab.
 
+### Fixed
+
+- Check the Three.js mixed vector shader on each WebGL context that draws a
+  layer, not only the first, and again after a lost context is restored. Each
+  context is checked once, so a document shown in two renderers, such as a
+  main view and a minimap, does not recompile the check every frame.
+
 ## [0.2.6] - 2026-12-17
 
 ### Fixed

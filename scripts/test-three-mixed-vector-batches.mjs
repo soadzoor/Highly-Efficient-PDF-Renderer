@@ -292,6 +292,20 @@ try {
   assert.equal(pageGl.links, 6, "re-enabling starts with a fresh cache");
   setThreeWebGLProgramRetention(pageHost, false);
 
+  // One layer drawn by two renderers, such as a main view and a minimap, without retention.
+  const viewGl = mockGl(), minimapGl = mockGl();
+  const viewHost = { isWebGLRenderer: true, getContext: () => viewGl };
+  const minimapHost = { isWebGLRenderer: true, getContext: () => minimapGl };
+  const shared = layers(sceneOf());
+  for (let frame = 0; frame < 3; frame++) {
+    for (const view of [viewHost, minimapHost]) {
+      shared.refresh(); shared.mixed.update(shared.roots, view, camera);
+      assert(shared.mixed.group.visible);
+    }
+  }
+  assert.deepEqual([viewGl.links, minimapGl.links], [1, 1], "alternating renderers probe each context only once");
+  shared.dispose();
+
   const lodScene = sceneOf(800);
   for (let i = 0; i < 800; i++) {
     lodScene.endpoints.set([-1, 5, 11, 5], i * 4);
