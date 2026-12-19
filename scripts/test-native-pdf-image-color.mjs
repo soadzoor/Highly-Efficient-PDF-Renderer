@@ -470,7 +470,7 @@ async function testImages(colors, functions) {
   assert.deepEqual([...jbig2.globals], [1, 2, 3]);
   assert.equal(ccitt.format, HEPR_IMAGE_FORMAT.Rgba8);
   assert.equal(ccitt.codecRequest, null, "supported CCITT is decoded without an external codec request");
-  assert.deepEqual([...ccitt.data], [255, 255, 255, 255]);
+  assert.deepEqual([...ccitt.data], [0, 0, 0, 255]);
   assert.equal(requests.length, 3, "only external image codecs are surfaced");
   const wide = images.describe(await images.add(ref(18)));
   assert.equal(wide.width, 70000, "valid image dimensions are attempted beyond the former default ceiling");
@@ -485,7 +485,7 @@ async function testImages(colors, functions) {
   const strictCodecs = new NativePdfImageRegistry(document, colors, { codecPolicy: "error" });
   assert.deepEqual(
     [...strictCodecs.describe(await strictCodecs.add(ref(32))).data],
-    [255, 255, 255, 255],
+    [0, 0, 0, 255],
     "the strict external-codec policy still accepts native CCITT"
   );
   await assert.rejects(

@@ -579,13 +579,7 @@ export class NativePdfImageRegistry {
               limits: imageCcittLimits(this.document, encodedSize.columns)
             }
           );
-          let normalizedBytes = normalizeCcittBlackPolarity(
-            ccitt.bytes,
-            ccitt.columns,
-            ccitt.rows,
-            ccitt.blackIs1,
-            signal
-          );
+          let normalizedBytes = ccitt.bytes;
           // Producers occasionally encode a few more or fewer columns or rows
           // than the Image XObject declares. Other viewers read the declared
           // size from the decoded rows, so crop or pad with white to match.
@@ -2087,35 +2081,6 @@ function isUnsupportedCcittCapability(cause: unknown): cause is PdfError {
   return reason === "ccitt-extension-mode" ||
     reason === "ccitt-1d-extension-mode" ||
     reason === "ccitt-unsupported-parameter";
-}
-
-/**
- * The fax kernel preserves /BlackIs1 in its packed result. The generic image
- * sample pipeline uses PDF DeviceGray convention (zero black, one white), so
- * normalize fax polarity before applying the Image XObject's /Decode array.
- * This deliberately keeps /BlackIs1 and /Decode as two independent steps.
- */
-function normalizeCcittBlackPolarity(
-  bytes: Uint8Array,
-  columns: number,
-  rows: number,
-  blackIs1: boolean,
-  signal?: AbortSignal
-): Uint8Array {
-  if (!blackIs1) return bytes;
-  const rowStride = Math.ceil(columns / 8);
-  const tailBits = columns & 7;
-  const tailMask = tailBits === 0 ? 0xff : (0xff << (8 - tailBits)) & 0xff;
-  for (let row = 0; row < rows; row += 1) {
-    if ((row & 0x3ff) === 0) throwIfAborted(signal);
-    const rowStart = row * rowStride;
-    const rowEnd = rowStart + rowStride;
-    for (let offset = rowStart; offset < rowEnd; offset += 1) {
-      bytes[offset] ^= 0xff;
-    }
-    bytes[rowEnd - 1] &= tailMask;
-  }
-  return bytes;
 }
 
 function codecFormat(codec: NativeImageCodec): number {

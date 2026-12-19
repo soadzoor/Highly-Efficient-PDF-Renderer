@@ -47,16 +47,16 @@ try {
     const blackIsOne = images.describe(await images.add(ref(11)));
     assert.deepEqual(
       [...blackIsOne.data],
-      [...g3.data],
-      "/BlackIs1 changes fax polarity without changing visible DeviceGray colours"
+      rgbaBits([0, 0, 1, 1, 1, 1, 0, 0]),
+      "/BlackIs1 reverses fax samples before /Decode mapping"
     );
     const inverted = images.describe(await images.add(ref(12)));
     assert.deepEqual([...inverted.data], rgbaBits([0, 0, 1, 1, 1, 1, 0, 0]));
     const blackIsOneInverted = images.describe(await images.add(ref(39)));
     assert.deepEqual(
       [...blackIsOneInverted.data],
-      [...inverted.data],
-      "/BlackIs1 is normalized before the independent image /Decode mapping"
+      [...g3.data],
+      "/Decode maps the /BlackIs1-reversed fax samples independently"
     );
 
     const stencilIndex = await images.add(ref(13));
