@@ -6,6 +6,8 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-20
+
 ### Changed
 
 - Issue and pull request references in the changelog are full GitHub links, so
@@ -1361,7 +1363,7 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   shadings, and physical press calibration are tracked in the
   [follow-up checklist](docs/development.md#font-local-postscript-follow-ups).
 
-[Unreleased]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.7...HEAD
+[Unreleased]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.8...HEAD
 [0.1.57]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.56...v0.1.57
 [0.1.58]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.57...v0.1.58
 [0.1.59]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.1.58...v0.1.59
@@ -1385,3 +1387,4 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 [0.2.5]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.4...v0.2.5
 [0.2.6]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.5...v0.2.6
 [0.2.7]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.6...v0.2.7
+[0.2.8]: https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/compare/v0.2.7...v0.2.8
