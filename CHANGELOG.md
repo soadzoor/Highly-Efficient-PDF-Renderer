@@ -6,6 +6,15 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve `/BlackIs1` polarity for CCITT fax image samples before applying an
+  Image XObject `/Decode` array, matching PDFium, MuPDF and Ghostscript instead
+  of cancelling `/BlackIs1` and double-inverting `/BlackIs1 true` with
+  `/Decode [1 0]`. Size-mismatched scans also pad cropped rows and columns with
+  the same polarity-aware white sample, so `/BlackIs1 true` images no longer
+  gain black padding.
+
 ## [0.2.7] - 2026-12-18
 
 ### Added
