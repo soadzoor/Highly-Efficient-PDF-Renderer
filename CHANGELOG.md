@@ -6,14 +6,27 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Changed
+
+- Issue and pull request references in the changelog are full GitHub links, so
+  they also work when reading `CHANGELOG.md` itself, not only in GitHub
+  Releases. Coding agents are asked to link issues, pull requests and commits
+  the same way.
+
 ### Fixed
 
-- Preserve `/BlackIs1` polarity for CCITT fax image samples before applying an
-  Image XObject `/Decode` array, matching PDFium, MuPDF and Ghostscript instead
-  of cancelling `/BlackIs1` and double-inverting `/BlackIs1 true` with
-  `/Decode [1 0]`. Size-mismatched scans also pad cropped rows and columns with
-  the same polarity-aware white sample, so `/BlackIs1 true` images no longer
-  gain black padding.
+- CCITT fax scans that combine `/BlackIs1 true` with `/Decode [1 0]`, a common
+  scanner output, no longer render with inverted colours. `/BlackIs1` now only
+  sets the polarity of the decoded fax samples and the image `/Decode` array
+  maps them independently, matching PDFium, MuPDF and Ghostscript. As with
+  those viewers, `/BlackIs1 true` images and image masks without a
+  compensating `/Decode` now render reversed: images inverted, and masks
+  painting the fax-white pixels instead of the black ones. Fax data smaller
+  than the declared image is padded with white rows and columns for either
+  polarity. HEP files converted from affected PDFs by earlier versions keep
+  the old pixels; convert them again to pick up the fix. Contributed in
+  [#19](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/pull/19) by
+  @mtpiercey.
 
 ## [0.2.7] - 2026-12-18
 
@@ -30,7 +43,9 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   Native retains compositor and highlight shaders. Three.js retains warmed
   programs or pipelines (WebGPU on r186) and successful WebGL mixed-vector
   checks. The API guide covers warm-up, opt-in caching and cleanup.
-  Reported in #18 by @Benoitkab.
+  Reported in
+  [#18](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/issues/18) by
+  @Benoitkab.
 
 ### Changed
 
@@ -140,12 +155,14 @@ moves those notes into a dated version section and uses them for the GitHub Rele
   bounded to the table, and a `font.sfnt-cmap-length-clamped` warning reports
   it. Subtables whose arrays are actually cut off are still refused.
 - Open PDFs with `/Zoom`, `/User` or `/Language` View usage categories, including
-  the ISO 32000-2 sponsored edition (#17). Native and Three.js viewers follow
-  `/Zoom` ranges until a manual layer choice overrides them. Reset restores
-  automatic visibility. Re-export older HEP files from the PDF to include
-  the ranges. Invalid ranges warn and retain the configured state. `/User`
-  and `/Language` still emit `optional-content.usage-category-ignored`. A
-  `/View` recommendation in the same application still applies.
+  the ISO 32000-2 sponsored edition
+  ([#17](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/issues/17)).
+  Native and Three.js viewers follow `/Zoom` ranges until a manual layer
+  choice overrides them. Reset restores automatic visibility. Re-export older
+  HEP files from the PDF to include the ranges. Invalid ranges warn and retain
+  the configured state. `/User` and `/Language` still emit
+  `optional-content.usage-category-ignored`. A `/View` recommendation in the
+  same application still applies.
 - Draw long documents with a few transparency groups or blend modes far more
   cheaply when many pages are visible. In the 1023-page ISO 32000-2 sponsored
   edition, six groups and twelve blend-mode paints turned off text LOD for the
@@ -228,7 +245,8 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 - Stop Three.js mixed vector batching from drawing a layer's ordinary batches
   for one frame on top of the mixed batch, out of paint order, when the layer
   stops being hidden as a whole. While zooming dense plans, fills could
-  briefly cover the hatches and lines beneath them. Reported in #16 by
+  briefly cover the hatches and lines beneath them. Reported in
+  [#16](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/issues/16) by
   @santerihanninen.
 - Stop multi-page documents with an image or gradient on many pages, such as
   scanned books, from hanging the browser in the Three.js integration at

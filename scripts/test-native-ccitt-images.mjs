@@ -144,6 +144,12 @@ try {
       [...rgbaBits([1, 1, 0, 0, 0, 0, 1, 1, 1, 1]), ...rgbaBits(Array(10).fill(1))],
       "/BlackIs1 true fills trailing padded columns with white"
     );
+    const blackIsOnePartialByte = adjusted.describe(await adjusted.add(ref(50)));
+    assert.deepEqual(
+      [...blackIsOnePartialByte.data],
+      rgbaBits([1, 1, 0, 0, 0, 0, 1, 1]),
+      "/BlackIs1 true pads the unused bits of a partially copied byte with white"
+    );
     for (const objectNumber of [45, 46]) {
       const extraRow = adjusted.describe(await adjusted.add(ref(objectNumber)));
       assert.equal(extraRow.height, 1);
@@ -158,6 +164,7 @@ try {
       ]),
       [["image.ccitt-size-adjusted", 1728, 1], ["image.ccitt-size-adjusted", 8, 1],
         ["image.ccitt-size-adjusted", 8, 1], ["image.ccitt-size-adjusted", 8, 1],
+        ["image.ccitt-size-adjusted", 6, 1],
         ["image.ccitt-size-adjusted", 8, 2], ["image.ccitt-size-adjusted", 8, 2]]
     );
     sizeDiagnostics.length = 0;
@@ -444,6 +451,16 @@ function ccittImageFixture() {
         "/Width 10 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
         "/DecodeParms << /Columns 8 /Rows 1 /EndOfBlock false /BlackIs1 true >> /Decode [1 0]",
         pattern
+      )
+    },
+    {
+      // Six encoded columns end mid-byte, so the two padded columns share a
+      // byte with decoded samples.
+      number: 50,
+      body: image(
+        "/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
+        "/DecodeParms << /Columns 6 /Rows 1 /EndOfBlock false /BlackIs1 true >> /Decode [1 0]",
+        packBits("0111 011") // white(2), black(4)
       )
     },
     ...[0, 1].map((rows, index) => ({
