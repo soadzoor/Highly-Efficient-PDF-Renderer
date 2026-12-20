@@ -1,0 +1,1 @@
+let e;function t(){return e??=n()?import(`./nodePdfResources-DGpqu86g.js`).then(({createNodeBundledStandardFontResolver:e})=>e()):import(`./standardFontResolver-D_IR2M-9.js`).then(({createBundledStandardFontResolver:e})=>e()),e}function n(){return typeof globalThis.process?.versions?.node==`string`}export{t as nativeVectorMissingFontResolver};
