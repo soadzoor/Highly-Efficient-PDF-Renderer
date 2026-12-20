@@ -65,6 +65,14 @@ try {
     assert.equal(stencil.imageMask, true);
     assert.deepEqual([...stencil.data], [0, 0, 255, 255, 255, 255, 0, 0]);
 
+    const blackIsOneStencil = images.describe(await images.add(ref(48)));
+    assert.equal(blackIsOneStencil.imageMask, true);
+    assert.deepEqual(
+      [...blackIsOneStencil.data],
+      [255, 255, 0, 0, 0, 0, 255, 255],
+      "/BlackIs1 reverses image-mask coverage"
+    );
+
     const mixed = images.describe(await images.add(ref(14)));
     assert.equal(mixed.height, 2);
     assert.deepEqual(
@@ -124,6 +132,18 @@ try {
       [...rgbaBits([1, 1, 0, 0, 0, 0, 1, 1]), ...rgbaBits(Array(8).fill(1))],
       "a missing encoded row is padded with white"
     );
+    const blackIsOnePadded = adjusted.describe(await adjusted.add(ref(47)));
+    assert.deepEqual(
+      [...blackIsOnePadded.data],
+      [...rgbaBits([1, 1, 0, 0, 0, 0, 1, 1]), ...rgbaBits(Array(8).fill(1))],
+      "/BlackIs1 true with /Decode [1 0] still pads a missing row with white"
+    );
+    const blackIsOneTail = adjusted.describe(await adjusted.add(ref(49)));
+    assert.deepEqual(
+      [...blackIsOneTail.data],
+      [...rgbaBits([1, 1, 0, 0, 0, 0, 1, 1, 1, 1]), ...rgbaBits(Array(10).fill(1))],
+      "/BlackIs1 true fills trailing padded columns with white"
+    );
     for (const objectNumber of [45, 46]) {
       const extraRow = adjusted.describe(await adjusted.add(ref(objectNumber)));
       assert.equal(extraRow.height, 1);
@@ -137,6 +157,7 @@ try {
         diagnostic.details.decodedRows
       ]),
       [["image.ccitt-size-adjusted", 1728, 1], ["image.ccitt-size-adjusted", 8, 1],
+        ["image.ccitt-size-adjusted", 8, 1], ["image.ccitt-size-adjusted", 8, 1],
         ["image.ccitt-size-adjusted", 8, 2], ["image.ccitt-size-adjusted", 8, 2]]
     );
     sizeDiagnostics.length = 0;
@@ -401,6 +422,30 @@ function ccittImageFixture() {
       )
     },
     { number: 40, body: "<< /K 0 /Columns 8 /Rows 1 /EndOfBlock false >>" },
+    {
+      number: 47,
+      body: image(
+        "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
+        "/DecodeParms << /Columns 8 /Rows 1 /EndOfBlock false /BlackIs1 true >> /Decode [1 0]",
+        pattern
+      )
+    },
+    {
+      number: 48,
+      body: image(
+        "/Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
+        "/DecodeParms << /K 0 /Columns 8 /Rows 1 /EndOfBlock false /BlackIs1 true >>",
+        pattern
+      )
+    },
+    {
+      number: 49,
+      body: image(
+        "/Width 10 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
+        "/DecodeParms << /Columns 8 /Rows 1 /EndOfBlock false /BlackIs1 true >> /Decode [1 0]",
+        pattern
+      )
+    },
     ...[0, 1].map((rows, index) => ({
       number: 45 + index,
       body: image(

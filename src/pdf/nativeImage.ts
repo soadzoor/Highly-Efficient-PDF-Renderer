@@ -590,6 +590,7 @@ export class NativePdfImageRegistry {
               ccitt.rows,
               width,
               height,
+              ccitt.blackIs1,
               signal
             );
             this.onDiagnostic?.({
@@ -2029,18 +2030,23 @@ function readCcittEncodedSize(
   };
 }
 
-/** Crop or white-pad a packed 1-bit bitmap (one = white) to a new size. */
+/**
+ * Crop or pad a packed 1-bit bitmap to a new size. Padding uses the sample
+ * value for white, which is zero when /BlackIs1 marks a one bit as black.
+ */
 function fitPackedBitmap(
   source: Uint8Array,
   sourceColumns: number,
   sourceRows: number,
   columns: number,
   rows: number,
+  blackIs1: boolean,
   signal?: AbortSignal
 ): Uint8Array {
   const sourceStride = Math.ceil(sourceColumns / 8);
   const stride = Math.ceil(columns / 8);
-  const output = new Uint8Array(stride * rows).fill(0xff);
+  const white = blackIs1 ? 0x00 : 0xff;
+  const output = new Uint8Array(stride * rows).fill(white);
   const copiedColumns = Math.min(sourceColumns, columns);
   const wholeBytes = copiedColumns >>> 3;
   const tailBits = copiedColumns & 7;
@@ -2051,7 +2057,7 @@ function fitPackedBitmap(
     const start = row * stride;
     output.set(source.subarray(sourceStart, sourceStart + wholeBytes), start);
     if (tailBits !== 0) {
-      output[start + wholeBytes] = (source[sourceStart + wholeBytes] & tailMask) | (~tailMask & 0xff);
+      output[start + wholeBytes] = (source[sourceStart + wholeBytes] & tailMask) | (~tailMask & white);
     }
   }
   return output;
