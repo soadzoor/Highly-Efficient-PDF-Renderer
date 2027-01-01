@@ -36,7 +36,9 @@ vec4 heprRasterColor(vec2 uv, vec2 uvDx, vec2 uvDy) {
       color = texelFetch(uRasterTex, clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - 1), 0);
     } else color = textureGrad(uRasterTex, uv, uvDx, uvDy);
     if (uRasterOpaque > 0.5) color.a = 1.0;
-  } else {
+  }
+#ifndef HEPR_RASTER_COLOR_ONLY
+  else {
     float footprint = max(length(uvDx * uRasterMonoSize), length(uvDy * uRasterMonoSize));
     float lod = max(0.0, log2(max(footprint, 1.0)));
     float coverage = 0.0;
@@ -55,6 +57,7 @@ vec4 heprRasterColor(vec2 uv, vec2 uvDx, vec2 uvDy) {
     }
     color = mix(uRasterMonoColor0, uRasterMonoColor1, coverage);
   }
+#endif
   return color;
 }`)
     // Derivatives are measured before either sampling branch or a clip discard.

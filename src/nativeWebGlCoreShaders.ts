@@ -1023,7 +1023,9 @@ void main() {
     discard;
   }
   outColor = color;
+#ifndef HEPR_RASTER_UNCLIPPED
   outColor *= heprVectorClipAA(vWorld, clipAAWidth);
+#endif
 }
 `;
 
