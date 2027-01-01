@@ -293,10 +293,10 @@ by default. If its installation fails or optional dependencies were omitted,
 install both packages with `npm install @soadzoor/hepr @napi-rs/canvas` and run
 `npx pdf-to-hep` from that project.
 
-Current HEP readers support scene schemas **v9–v16**. Exports select the version
-required by their stored features. Eligible oversized JPEG 2000 images retain
-their original compression and full-resolution pixels in v16, without another
-lossy encode; only exports using this storage require a v16-capable reader.
+Current HEP readers support scene schemas **v9–v17**. Exports select the version
+required by their stored features; those with strokes or fills use v17. Eligible
+oversized JPEG 2000 images retain their original compression and full-resolution
+pixels, without another lossy encode.
 Regenerate archives with scene schemas older than v9 from the original PDFs.
 Exports retain hidden content and original layer defaults; temporary layer
 visibility and primitive colors remain per-view settings.

@@ -297,7 +297,7 @@ try {
     const bytes = await blob.arrayBuffer();
     const archive = await HepArchive.loadAsync(bytes);
     const manifest = JSON.parse(await archive.file("manifest.json").async("string"));
-    assert.equal(manifest.formatVersion, 9);
+    assert.equal(manifest.formatVersion, 17);
     const loaded = await loadSceneFromHep(bytes);
     assert.equal(loaded.drawRuns[0].optionalContent, 1, "v8 carries the condition in the draw-run section");
     assert.deepEqual(loaded.optionalContent, original.optionalContent);

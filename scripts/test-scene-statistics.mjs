@@ -62,7 +62,7 @@ try {
 
       const archive = await HepArchive.loadAsync(bytes);
       const manifest = JSON.parse(await archive.file("manifest.json").async("string"));
-      assert.equal(manifest.formatVersion, 9, "statistics roundtrips use the current HEP format");
+      assert.equal(manifest.formatVersion, 17, "statistics roundtrips use the current HEP format");
       assert.equal("operatorCount" in manifest.scene, false, "HEP files carry no parser operator counter");
       delete manifest.scene.imageLayerSegmentCount;
       for (const key of ["discardedTransparentCount", "discardedDegenerateCount",

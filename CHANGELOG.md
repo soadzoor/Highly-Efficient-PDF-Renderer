@@ -6,6 +6,23 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Changed
+
+- HEPs with strokes or fills use scene v17 and need this version or newer to
+  open. Existing v9–v16 HEPs still open unchanged. Export them again from the
+  original PDF to get the corrected positions.
+- HEP sizes change with the finer positions. In the bundled examples, default
+  exports of stroke-heavy drawings grow by 7–9%, and a fill-heavy map shrinks by
+  14%.
+
+### Fixed
+
+- Strokes and fills keep their position on large sheets and in long documents,
+  and horizontal and vertical lines stay straight
+  ([#20](https://github.com/soadzoor/Highly-Efficient-PDF-Renderer/issues/20)).
+  They were rounded to 65,535 steps across the whole scene, and now use the 1/512
+  unit grid of clip paths and text, in both opened PDFs and HEPs.
+
 ## [0.2.8] - 2026-12-20
 
 ### Changed

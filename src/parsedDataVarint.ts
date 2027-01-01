@@ -47,8 +47,8 @@ export function zigzagDecode32(encoded: number): number {
 }
 
 /**
- * Shared uint16 range quantization used by the q16 texture codecs and the
- * stroke geometry section. Writer, reader, and the curve-control predictor
+ * Shared uint16 range quantization used by glyph outlines and by the strokes
+ * and fills of scene v9–v16. Writer, reader, and the curve-control predictor
  * must all use this one formula pair so reconstruction is bit-exact.
  */
 export function encodeRangeUint16(rawValue: number, min: number, max: number): number {
@@ -285,36 +285,6 @@ export function decodeFixed512DeltaColumnInto(
   if (o !== byteEnd) {
     throw new Error(`Fixed-point delta column length mismatch (at ${o}, expected ${byteEnd}).`);
   }
-}
-
-/**
- * Encodes one channel of an interleaved Uint16Array (already range-quantized)
- * as zigzag varint deltas against the previous value in the same channel.
- */
-export function encodeU16DeltaColumn(
-  quantized: Uint16Array,
-  count: number,
-  stride: number,
-  channel: number
-): Uint8Array {
-  const out = new Uint8Array(count * 3 + 8);
-  let o = 0;
-  let prev = 0;
-  for (let i = 0; i < count; i += 1) {
-    const q = quantized[i * stride + channel];
-    const delta = q - prev;
-    prev = q;
-    let z = delta < 0 ? -delta * 2 - 1 : delta * 2;
-    for (;;) {
-      if (z < 128) {
-        out[o++] = z;
-        break;
-      }
-      out[o++] = (z & 127) | 128;
-      z = Math.floor(z / 128);
-    }
-  }
-  return out.slice(0, o);
 }
 
 /** Decodes a u16 delta column back into one channel of an interleaved Uint16Array. */

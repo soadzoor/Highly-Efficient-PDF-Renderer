@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 // image/sample buffers. Bitwise shifts would wrap these valid wire offsets.
 const sites = [
   { file: "hepShared.ts", label: "stroke metadata decode", pattern: /const isQuad = \(metaBytes\[([^\]]+)\]/, parameters: ["i"] },
-  { file: "hepShared.ts", label: "stroke metadata encode", pattern: /bitset\[([^\]]+)\] \|=/, parameters: ["i"] },
+  { file: "hepSegments.ts", label: "segment bitset encode", pattern: /quadratic\[([^\]]+)\] \|=/, parameters: ["i"] },
   { file: "heprDocumentData.ts", label: "retained Gray1 expansion", pattern: /const value = \(\(data\[([^\]]+)\]/, parameters: ["x", "y", "rowBytes"], rows: true },
   { file: "heprCanvas2dRenderer.ts", label: "Canvas Gray1 expansion", pattern: /const value = \(\(data\[([^\]]+)\]/, parameters: ["x", "y", "stride"], rows: true },
   { file: "pdf/nativeVectorPage.ts", label: "Gray1 image mask", pattern: /return \(image\.data\[([^\]]+)\]/, parameters: ["x", "y", "image"], rows: true, image: true },

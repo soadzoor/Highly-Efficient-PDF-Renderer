@@ -28,6 +28,7 @@ import {
   type HepArchiveEntry
 } from "./hepContainer";
 import { waitForLoad } from "./loadCancellation";
+import { readPositionGrid } from "./hepPositionGrid";
 import {
   GRADIENT_LUT_WIDTH,
   inferPageTextRanges,
@@ -81,12 +82,17 @@ import {
   PARSED_DATA_RASTER_REPEAT_FORMAT_VERSION,
   PARSED_DATA_SHARED_RASTER_FORMAT_VERSION,
   PARSED_DATA_JPX_FORMAT_VERSION,
+  PARSED_DATA_POSITION_GRID_FORMAT_VERSION,
+  STROKE_GRID_ENCODING,
+  FILL_SEGMENTS_PATH,
   readTexturePayloadAsFloat32,
   readNonNegativeInt,
   preparedStrokeGeometry,
+  preparedFillSegments,
   preparedHepScenes,
   readFiniteNumberArray,
   decodeStrokeGeometry,
+  decodeFillSegments,
   TEXT_INDEX_JSON_PATH,
   TEXT_CHAR_MAP_PATH,
   TEXT_FALLBACK_PATH,
@@ -101,6 +107,7 @@ import type {
   TextIndexManifestMeta,
   TextIndexPageEntry,
   StrokeGeometrySectionMeta,
+  FillSegmentsMeta,
   TextInstancesSectionMeta,
   StrokeGeometryExport,
   NativeGradientResources
@@ -234,7 +241,7 @@ async function readTextIndexV2(
   return { version: 2, pages };
 }
 
-function parseStrokeGeometrySection(value: unknown): StrokeGeometrySectionMeta | null {
+function parseStrokeGeometrySection(value: unknown, formatVersion: number): StrokeGeometrySectionMeta | null {
   if (typeof value !== "object" || !value) {
     return null;
   }
@@ -248,25 +255,13 @@ function parseStrokeGeometrySection(value: unknown): StrokeGeometrySectionMeta |
     ? undefined
     : Number(raw.clippedSegmentCount);
   const segmentCount = Number(raw.segmentCount);
-  const curveCount = Number(raw.curveCount);
-  const quantizationMin = readFiniteNumberArray(raw.quantizationMin, 4);
-  const quantizationMax = readFiniteNumberArray(raw.quantizationMax, 4);
-  const ctrlQuantizationMin = readFiniteNumberArray(raw.ctrlQuantizationMin, 2);
-  const ctrlQuantizationMax = readFiniteNumberArray(raw.ctrlQuantizationMax, 2);
-  const endpointColumnByteLengths = readFiniteNumberArray(raw.endpointColumnByteLengths, 4);
+  const gridEncoded = readSceneSectionEncoding(raw, STROKE_GRID_ENCODING, formatVersion,
+    "stroke geometry", PARSED_DATA_POSITION_GRID_FORMAT_VERSION);
   if (
     !endpointsFile ||
     !metaFile ||
     !Number.isInteger(segmentCount) ||
     segmentCount < 0 ||
-    !Number.isInteger(curveCount) ||
-    curveCount < 0 ||
-    !quantizationMin ||
-    !quantizationMax ||
-    !ctrlQuantizationMin ||
-    !ctrlQuantizationMax ||
-    !endpointColumnByteLengths ||
-    endpointColumnByteLengths.some((length) => !Number.isInteger(length) || length < 0) ||
     ((clipBoundsFile === undefined) !== (clippedSegmentCount === undefined)) ||
     (clippedSegmentCount !== undefined &&
       (!Number.isInteger(clippedSegmentCount) ||
@@ -274,11 +269,37 @@ function parseStrokeGeometrySection(value: unknown): StrokeGeometrySectionMeta |
   ) {
     throw new Error("HEP file has an invalid strokeGeometry section.");
   }
-  return {
+  const files = {
     endpointsFile,
     metaFile,
     ...(clipBoundsFile === undefined ? {} : { clipBoundsFile, clippedSegmentCount }),
-    segmentCount,
+    segmentCount
+  };
+  if (gridEncoded) {
+    const grid = readPositionGrid(raw.grid);
+    if (!grid) throw new Error("HEP file has an invalid strokeGeometry section.");
+    return { ...files, encoding: STROKE_GRID_ENCODING, grid };
+  }
+  const curveCount = Number(raw.curveCount);
+  const quantizationMin = readFiniteNumberArray(raw.quantizationMin, 4);
+  const quantizationMax = readFiniteNumberArray(raw.quantizationMax, 4);
+  const ctrlQuantizationMin = readFiniteNumberArray(raw.ctrlQuantizationMin, 2);
+  const ctrlQuantizationMax = readFiniteNumberArray(raw.ctrlQuantizationMax, 2);
+  const endpointColumnByteLengths = readFiniteNumberArray(raw.endpointColumnByteLengths, 4);
+  if (
+    !Number.isInteger(curveCount) ||
+    curveCount < 0 ||
+    !quantizationMin ||
+    !quantizationMax ||
+    !ctrlQuantizationMin ||
+    !ctrlQuantizationMax ||
+    !endpointColumnByteLengths ||
+    endpointColumnByteLengths.some((length) => !Number.isInteger(length) || length < 0)
+  ) {
+    throw new Error("HEP file has an invalid strokeGeometry section.");
+  }
+  return {
+    ...files,
     curveCount,
     quantizationMin,
     quantizationMax,
@@ -286,6 +307,28 @@ function parseStrokeGeometrySection(value: unknown): StrokeGeometrySectionMeta |
     ctrlQuantizationMax,
     endpointColumnByteLengths
   };
+}
+
+function parseFillSegmentsSection(value: unknown, formatVersion: number): FillSegmentsMeta | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (formatVersion < PARSED_DATA_POSITION_GRID_FORMAT_VERSION) {
+    throw new Error(`Fill segments require HEP scene format v${PARSED_DATA_POSITION_GRID_FORMAT_VERSION}.`);
+  }
+  const raw = typeof value === "object" && value ? value as Record<string, unknown> : {};
+  const segmentCount = raw.segmentCount;
+  const grid = readPositionGrid(raw.grid);
+  if (
+    raw.file !== FILL_SEGMENTS_PATH ||
+    typeof segmentCount !== "number" ||
+    !Number.isSafeInteger(segmentCount) ||
+    segmentCount < 0 ||
+    !grid
+  ) {
+    throw new Error("HEP file has an invalid fillSegments section.");
+  }
+  return { file: FILL_SEGMENTS_PATH, segmentCount, grid };
 }
 
 function parseTextInstancesSection(value: unknown): TextInstancesSectionMeta | null {
@@ -485,9 +528,10 @@ async function loadSceneFromHepInternal(
       manifest.formatVersion !== PARSED_DATA_GROUP_RUN_FORMAT_VERSION &&
       manifest.formatVersion !== PARSED_DATA_RASTER_REPEAT_FORMAT_VERSION &&
       manifest.formatVersion !== PARSED_DATA_SHARED_RASTER_FORMAT_VERSION &&
-      manifest.formatVersion !== PARSED_DATA_JPX_FORMAT_VERSION) {
+      manifest.formatVersion !== PARSED_DATA_JPX_FORMAT_VERSION &&
+      manifest.formatVersion !== PARSED_DATA_POSITION_GRID_FORMAT_VERSION) {
     throw new Error(
-      `HEP format v${String(manifest.formatVersion)} is not supported; expected v${PARSED_DATA_FORMAT_VERSION}–v${PARSED_DATA_JPX_FORMAT_VERSION}. Re-export the HEP file with the current version.`
+      `HEP format v${String(manifest.formatVersion)} is not supported; expected v${PARSED_DATA_FORMAT_VERSION}–v${PARSED_DATA_POSITION_GRID_FORMAT_VERSION}. Re-export the HEP file with the current version.`
     );
   }
 
@@ -499,7 +543,8 @@ async function loadSceneFromHepInternal(
   const sceneMeta = typeof manifest.scene === "object" && manifest.scene ? manifest.scene : {};
   const manifestTextures = Array.isArray(manifest.textures) ? manifest.textures : [];
 
-  const strokeGeometrySection = parseStrokeGeometrySection(manifest.strokeGeometry);
+  const strokeGeometrySection = parseStrokeGeometrySection(manifest.strokeGeometry, manifest.formatVersion);
+  const fillSegmentsSection = parseFillSegmentsSection(manifest.fillSegments, manifest.formatVersion);
   const textInstancesSection = parseTextInstancesSection(manifest.textInstances);
   const textGlyphSegmentsSection = parseTextGlyphSegmentsSection(manifest.textGlyphSegments);
 
@@ -588,7 +633,10 @@ async function loadSceneFromHepInternal(
   const gradientStrokeStylesEntry = await readTexture("gradient-stroke-styles", false);
 
   const fillPathCount = readNonNegativeInt(sceneMeta.fillPathCount, fillPathMetaAEntry?.logicalItemCount ?? 0);
-  const fillSegmentCount = readNonNegativeInt(sceneMeta.fillSegmentCount, fillPrimitiveAEntry?.logicalItemCount ?? 0);
+  const fillSegmentCount = readNonNegativeInt(sceneMeta.fillSegmentCount, fillSegmentsSection?.segmentCount ?? fillPrimitiveAEntry?.logicalItemCount ?? 0);
+  if (fillSegmentsSection && fillSegmentsSection.segmentCount !== fillSegmentCount) {
+    throw new Error("HEP scene fill segment count does not match its fillSegments section.");
+  }
   const segmentCount = strokeGeometrySection?.segmentCount ?? 0;
   const textInstanceCount = textInstancesSection?.count ?? 0;
   const textGlyphCount = readNonNegativeInt(sceneMeta.textGlyphCount, textGlyphMetaAEntry?.logicalItemCount ?? 0);
@@ -649,8 +697,15 @@ async function loadSceneFromHepInternal(
   const fillPathMetaA = trimTextureForItemCount(fillPathMetaAEntry?.data ?? new Float32Array(0), fillPathCount, "fill-path-meta-a");
   const fillPathMetaB = trimTextureForItemCount(fillPathMetaBEntry?.data ?? new Float32Array(0), fillPathCount, "fill-path-meta-b");
   const fillPathMetaC = trimTextureForItemCount(fillPathMetaCEntry?.data ?? new Float32Array(0), fillPathCount, "fill-path-meta-c");
-  const fillSegmentsA = trimTextureForItemCount(fillPrimitiveAEntry?.data ?? new Float32Array(0), fillSegmentCount, "fill-primitives-a");
-  const fillSegmentsB = trimTextureForItemCount(fillPrimitiveBEntry?.data ?? new Float32Array(0), fillSegmentCount, "fill-primitives-b");
+  const encodedFills = fillSegmentsSection && {
+    bytes: await readSceneSectionBytes(archive, fillSegmentsSection.file, signal), meta: fillSegmentsSection
+  };
+  const { fillSegmentsA, fillSegmentsB } = encodedFills
+    ? decodeFillSegments(encodedFills.bytes, encodedFills.meta)
+    : {
+      fillSegmentsA: trimTextureForItemCount(fillPrimitiveAEntry?.data ?? new Float32Array(0), fillSegmentCount, "fill-primitives-a"),
+      fillSegmentsB: trimTextureForItemCount(fillPrimitiveBEntry?.data ?? new Float32Array(0), fillSegmentCount, "fill-primitives-b")
+    };
   const gradientMetaA = trimTextureForItemCount(gradientMetaAEntry?.data ?? new Float32Array(0), gradientCount, "gradient-meta-a");
   const gradientMetaB = trimTextureForItemCount(gradientMetaBEntry?.data ?? new Float32Array(0), gradientCount, "gradient-meta-b");
   const gradientMetaC = trimTextureForItemCount(gradientMetaCEntry?.data ?? new Float32Array(0), gradientCount, "gradient-meta-c");
@@ -951,6 +1006,9 @@ async function loadSceneFromHepInternal(
   validateScenePaintGraph(scene);
   if (strokeGeometry) {
     preparedStrokeGeometry.set(scene, strokeGeometry.encoded);
+  }
+  if (encodedFills) {
+    preparedFillSegments.set(scene, encodedFills);
   }
   scene.annotations = await readHepAnnotations(archive, sceneMeta.annotations, scene, signal);
   await readHepStructure(archive, sceneMeta.structure, scene, signal);
@@ -1632,11 +1690,11 @@ function readSceneSectionCount(
 }
 
 function readSceneSectionEncoding(descriptor: Record<string, unknown>, encoding: string,
-  formatVersion: number, label: string): boolean {
+  formatVersion: number, label: string, requiredVersion = PARSED_DATA_GROUP_RUN_FORMAT_VERSION): boolean {
   if (descriptor.encoding === undefined) return false;
   if (descriptor.encoding !== encoding) throw new Error(`Unsupported scene ${label} encoding.`);
-  if (formatVersion < PARSED_DATA_GROUP_RUN_FORMAT_VERSION) {
-    throw new Error(`Scene ${label} encoding requires HEP v${PARSED_DATA_GROUP_RUN_FORMAT_VERSION}.`);
+  if (formatVersion < requiredVersion) {
+    throw new Error(`Scene ${label} encoding requires HEP v${requiredVersion}.`);
   }
   return true;
 }
