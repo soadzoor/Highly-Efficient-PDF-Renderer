@@ -6,6 +6,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Reset the current point after closing a PDF path so a following shorthand cubic uses the correct first control point.
+
 ## [0.2.8] - 2026-12-20
 
 ### Changed
