@@ -1576,6 +1576,12 @@ once on the shared renderer before the first warm-up.
 | `WebGLRenderer` | `setThreeWebGLProgramRetention(renderer, true)` | Linked programs and successful mixed-vector shader checks |
 | `WebGPURenderer` | `setThreeWebGPUPipelineRetention(renderer, true)` | Successfully compiled render pipelines and their vertex and fragment stages |
 
+`await warmUpThreeWebGLPrograms(renderer, { signal })` goes further for WebGL:
+call it once at viewer setup, before any document is chosen. It turns retention
+on and links the programs of ordinary pages: strokes, fills, text, images,
+gradients, clips and transparency groups. The first document then no longer
+waits for them, provided it is opened with `compileForThreeRenderer()`.
+
 WebGPU retention uses the pipeline manager in Three.js r186. Other revisions
 and renderers using the WebGL fallback keep their normal pipeline lifetimes.
 Three.js still prepares each document's geometry, textures and bindings.

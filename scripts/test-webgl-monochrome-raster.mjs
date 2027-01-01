@@ -169,16 +169,19 @@ try {
   assert(shader.includes("texelFetch(image"), "packed coverage bytes use exact fetches before interpolation");
   assert(!RASTER_FRAGMENT_SHADER_SOURCE.includes("uRasterMonochrome"), "page background keeps the existing shader");
   testRasterColor(shader);
+  testRasterColor(shader, true);
 } finally {
   hooks.deregister();
 }
 
 console.log("WebGL packed monochrome raster tests passed");
 
-function testRasterColor(shader) {
+/** `colorOnly`: the program of a color image, without the monochrome branch (HEPR_RASTER_COLOR_ONLY). */
+function testRasterColor(shader, colorOnly = false) {
   // Expand componentwise vector multiplication for the scalar evaluator;
   // execute the shipped helper's sampling branches and palette interpolation.
   const source = shader.match(/vec4 heprRasterColor\([\s\S]*?\n}/)[0]
+    .replace(/#ifndef HEPR_RASTER_COLOR_ONLY\n([\s\S]*?)#endif\n/, (_, monochrome) => colorOnly ? "" : monochrome)
     .replace(/uvD([xy]) \* uRasterMonoSize/g, "vec2(uvD$1.x * uRasterMonoSize.x, uvD$1.y * uRasterMonoSize.y)")
     .replace(/floor\(uv \* uRasterMonoSize\)/g, "vec2(floor(uv.x * uRasterMonoSize.x), floor(uv.y * uRasterMonoSize.y))")
     .replace(/ivec2\(uRasterMonoSize\) - 1/g, "ivec2(uRasterMonoSize.x - 1, uRasterMonoSize.y - 1)")
@@ -199,6 +202,7 @@ function testRasterColor(shader) {
     [4, 0, 0, 1, ["nearest-bit"]], [4, 4, 0, 1, ["nearest-bit"]],
     [5, 0, 0, 0.5, ["nearest-coverage"]], [5, 4, 0, 0.5, ["nearest-coverage"]]
   ]) {
+    if (colorOnly && mode > 0.5) continue;
     const reads = [], uv = { x: 0.25, y: 0.75 }, size = { x: 8, y: 4 };
     const dx = { x: 2 ** lod / size.x, y: 0 }, dy = { x: 0, y: 0 };
     const { heprRasterColor } = evaluateGlsl(source, {

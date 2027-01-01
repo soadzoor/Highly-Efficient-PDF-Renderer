@@ -161,6 +161,24 @@ function hasPreparedRasterPixels(source: RasterLayerSource, plan: RasterTilePlan
   return !!source.gpuPreparation && sameRasterTilePlan(source.gpuPreparation.plan, plan);
 }
 
+const RASTER_COLOR_ONLY = "HEPR_RASTER_COLOR_ONLY";
+const RASTER_UNCLIPPED = "HEPR_RASTER_UNCLIPPED";
+
+/** Follow the uniforms of the material; a changed need builds the program again. */
+function specializeRasterProgram(material: THREE.RawShaderMaterial): void {
+  const defines = material.defines ??= {};
+  const wanted = {
+    [RASTER_COLOR_ONLY]: material.uniforms.uRasterMonochrome.value < 0.5,
+    [RASTER_UNCLIPPED]: material.uniforms.uVectorClipIndex.value === -1
+  };
+  for (const [name, needed] of Object.entries(wanted)) {
+    if (needed === (name in defines)) continue;
+    if (needed) defines[name] = 1;
+    else delete defines[name];
+    material.needsUpdate = true;
+  }
+}
+
 export class ThreeMaterialRasterLayer {
   private readonly resourceCache = new RasterResourceCache<THREE.Texture[]>(textures => {
     for (const texture of textures) texture.dispose();
@@ -909,10 +927,23 @@ export class ThreeMaterialRasterLayer {
       uniforms.uRasterQuad.value.fromArray(tile.quad);
       uniforms.uRasterUv.value.fromArray(tile.uv);
       uniforms.uRasterOpacity.value = source.opacity ?? 1;
+      this.specializeRasterPrograms(entry);
     }
     this.addRasterTiles(entry, textures);
     if (batch && !this.retargetTextureBatch(batch, image.rasterIndex, previous)) this.invalidateTextureBatches();
     this.trimResourceCache();
+  }
+
+  /**
+   * Leave out of an image's program the parts it cannot reach: the monochrome
+   * readers of a color image, the clip walk of an unclipped one. Linking both
+   * costs seconds on a cold Direct3D shader cache, page backgrounds included.
+   */
+  private specializeRasterPrograms(entry: Pick<RasterLayerEntry, "mesh" | "material">): void {
+    const completion = entry.mesh.children.find(child => child.userData.heprMultiplyCompletion) as THREE.Mesh | undefined;
+    for (const material of [entry.material, completion?.material]) {
+      if (material instanceof THREE.RawShaderMaterial) specializeRasterProgram(material);
+    }
   }
 
   private trimResourceCache(): void {
@@ -1463,8 +1494,9 @@ export class ThreeMaterialRasterLayer {
 
     bindRawPageTransform(material, pageBinding);
     initializeThreeVectorClip(material, this.vectorClipTexture);
-    const clippedMaterial = createThreeVectorClipMaterial(material, clipIndex);
+    const clippedMaterial = createThreeVectorClipMaterial(material, clipIndex) as THREE.RawShaderMaterial;
     if (clippedMaterial !== material) material.dispose();
+    specializeRasterProgram(clippedMaterial);
     const mesh = new THREE.Mesh(geometry, clippedMaterial);
     mesh.frustumCulled = false;
     mesh.renderOrder = renderOrder;
