@@ -1,3 +1,7 @@
+import * as THREE from "three";
+import { buildStrokeScene } from "./strokeSceneBuilder";
+import { setThreeWebGLProgramRetention } from "./threeShaderPreparation";
+import { warmUpScenes } from "./threeWebGlWarmup";
 import {
   loadPdfSceneFromSource,
   type PdfObjectGeneratorOptions,
@@ -239,6 +243,39 @@ async function prepareThreePdfObject(
   } finally {
     vectorLodReservation?.release();
   }
+}
+
+/**
+ * Link the paint programs of ordinary pages before any document is chosen, and
+ * keep them for the life of the renderer: on a cold Direct3D shader cache they
+ * take seconds, the first page's longest wait. Call it once the application is
+ * idle; `compileForThreeRenderer` of a document opened later finds them ready.
+ * Enables setThreeWebGLProgramRetention: pass false to it before
+ * renderer.dispose(). Does nothing on a renderer that is not WebGL.
+ */
+export async function warmUpThreeWebGLPrograms(
+  renderer: THREE.WebGLRenderer,
+  options: { signal?: AbortSignal } = {}
+): Promise<void> {
+  options.signal?.throwIfAborted();
+  if ((renderer as { isWebGLRenderer?: boolean }).isWebGLRenderer !== true) return;
+  setThreeWebGLProgramRetention(renderer, true);
+  const camera = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 100);
+  camera.position.z = 10;
+  camera.updateMatrixWorld(true);
+  const strokes = () => buildStrokeScene([
+    { points: [[1, 2], [9, 2]], width: 1, color: "red" }, { points: [[1, 4], [9, 4]], width: 1, color: "blue" }
+  ]);
+  // Together: the driver links what both ask for side by side.
+  const settled = await Promise.allSettled(warmUpScenes(strokes).map(async scene => {
+    const object = await createThreePdfObject(scene, { pageBackgroundOpacity: 1, signal: options.signal });
+    try {
+      await object.compileForThreeRenderer(renderer, camera, options.signal);
+    } finally {
+      object.dispose();
+    }
+  }));
+  for (const result of settled) if (result.status === "rejected") throw result.reason;
 }
 
 export { createCanvasInteractionController };
