@@ -907,8 +907,6 @@ const NO_STROKE_PAINT_CONTEXT = 0xffff_ffff;
 const DUPLICATE_STYLE_SCALE = 10_000;
 const COVER_DIRECTION_SCALE = 2_000;
 const COVER_OFFSET_SCALE = 200;
-const COVER_INTERVAL_EPSILON = 0.05;
-const COVER_HALF_WIDTH_EPSILON = 1e-4;
 // These are typed-array index capacities, not estimates of available memory.
 const DEFAULT_MAX_PATH_RESOURCES = 0xffff_ffff;
 const DEFAULT_MAX_PATH_VERBS = 0xffff_ffff;
@@ -927,6 +925,7 @@ const MAX_INPUT_SLICE_BYTES = 256 * 1024;
 const DEFAULT_YIELD_INTERVAL_MS = 50;
 const MAX_OPERAND_COUNT = 0xffff_ffff; // JavaScript array length capacity.
 const MAX_COVERAGE_GROUP_SIZE = 8_192;
+const MAX_COVERAGE_COMPARISONS = 65_536;
 const DEFAULT_MAX_MARKED_CONTENT_DEPTH = 0x7fff_ffff;
 const DEFAULT_MAX_MARKED_CONTENT = 0x7fff_ffff;
 const TEXT_SINK_OPERATORS = new Set([
@@ -7305,6 +7304,26 @@ async function cullContainedSegments(
   );
 }
 
+// A rounded group key is only a search hint. Check both endpoints against
+// the stored line, including bounds that a projection could round away.
+function coversLine(start: Float32Array, end: Float32Array, cover: number, candidate: number): boolean {
+  const x = start[cover], y = start[cover + 1], x1 = end[cover], y1 = end[cover + 1];
+  const ax = start[candidate], ay = start[candidate + 1], bx = end[candidate], by = end[candidate + 1];
+  if (Math.min(ax, bx) < Math.min(x, x1) || Math.max(ax, bx) > Math.max(x, x1) ||
+      Math.min(ay, by) < Math.min(y, y1) || Math.max(ay, by) > Math.max(y, y1)) return false;
+  if (x === x1 || y === y1) return true;
+  const dx = exactStrokeDelta(x1, x), dy = exactStrokeDelta(y1, y);
+  return dx * exactStrokeDelta(ay, y) === dy * exactStrokeDelta(ax, x) &&
+    dx * exactStrokeDelta(by, y) === dy * exactStrokeDelta(bx, x);
+}
+
+// Products of two Float32 values are exact in Float64. Keep the candidate
+// when subtraction loses precision, even at very distant off-page endpoints.
+function exactStrokeDelta(a: number, b: number): number {
+  const d = Math.fround(a - b);
+  return d + b === a && a - d === b ? d : NaN;
+}
+
 /**
  * Mark segments that an opaque collinear segment of the same style covers.
  * Unordered output may drop any covered segment. With `order`, output keeps
@@ -7379,6 +7398,9 @@ async function markContainedSegments(
     }
     coverageSorter.sortNow(candidates, starts, ends, styles, primitiveMeta);
     // Covers are positions in the sorted group, which index `starts`/`ends`.
+    // A dense group can share a rounded key without a single true cover.
+    // Stop optional culling and retain all unchecked strokes in that case.
+    let comparisons = 0;
     opaqueCovers.length = 0;
     for (let candidateNumber = 0; candidateNumber < candidates.length; candidateNumber += 1) {
       const candidate = candidates[candidateNumber];
@@ -7386,15 +7408,19 @@ async function markContainedSegments(
       const candidateWidth = styles[candidateOffset];
       let covered = false;
       for (let coverNumber = 0; coverNumber < opaqueCovers.length; coverNumber += 1) {
+        if (++comparisons > MAX_COVERAGE_COMPARISONS) return;
         const coverPosition = opaqueCovers[coverNumber];
         const cover = candidates[coverPosition];
-        if (styles[cover * 4] + COVER_HALF_WIDTH_EPSILON < candidateWidth) {
+        const coverOffset = cover * 4;
+        if (
+          styles[coverOffset] < candidateWidth ||
+          styles[coverOffset + 1] !== styles[candidateOffset + 1] ||
+          styles[coverOffset + 2] !== styles[candidateOffset + 2] ||
+          styles[coverOffset + 3] !== styles[candidateOffset + 3]
+        ) {
           continue;
         }
-        if (
-          starts[coverPosition] - COVER_INTERVAL_EPSILON <= starts[candidateNumber] &&
-          ends[coverPosition] + COVER_INTERVAL_EPSILON >= ends[candidateNumber]
-        ) {
+        if (coversLine(endpoints, primitiveMeta, coverOffset, candidateOffset)) {
           // In source order an earlier cover repaints nothing painted after it,
           // unless both belong to one run of the same paint.
           if (runs && cover < candidate && runs[cover] !== runs[candidate]) continue;
@@ -7641,7 +7667,6 @@ class CoverageObjectSorter {
     }
 
     // Use a total order across runtimes; epsilon ties are non-transitive.
-    // Apply coverage tolerances only in the containment checks.
     this.work.sort((a, b) =>
       b.halfWidth - a.halfWidth ||
       (b.end - b.start) - (a.end - a.start) ||
