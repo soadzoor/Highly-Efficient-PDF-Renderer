@@ -713,14 +713,14 @@ async function testPathsTransformsAndCurves() {
   assert.equal(transformed.maxHalfWidth, 2.5);
   assert.equal(transformed.operatorCount, 7);
 
-  // The compact builder keeps the pre-close shorthand-control current point
-  // after h in its normalized path representation.
+  // Closing returns to the subpath start. The next v takes its first
+  // control from that point, just as display-program output does.
   const shorthand = await compile(
-    "0 0 m 10 0 l h 10 10 20 20 v S",
+    "2 3 m 10 3 l 10 8 l h 10 16 20 20 v S",
     { enableSegmentMerge: false, enableInvisibleCull: false }
   );
   const explicit = await compile(
-    "0 0 m 10 0 l h 10 0 10 10 20 20 c S",
+    "2 3 m 10 3 l 10 8 l h 2 3 10 16 20 20 c S",
     { enableSegmentMerge: false, enableInvisibleCull: false }
   );
   assertSceneGeometryEqual(shorthand, explicit);

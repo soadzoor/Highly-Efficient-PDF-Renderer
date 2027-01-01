@@ -2690,7 +2690,7 @@ class DenseContentCompiler {
         } else {
           this.requireArgs(operator, args, 0);
         }
-        this.path.closePath(this.policy.displayProgram === true);
+        this.path.closePath();
         this.assertCurrentPathLimits(operator);
         return;
       case "W":
@@ -3709,7 +3709,7 @@ class DenseContentCompiler {
   private paintPath(operator: string): void {
     const closesPath = operator === "s" || operator === "b" || operator === "b*";
     if (closesPath) {
-      this.path.closePath(this.policy.displayProgram === true);
+      this.path.closePath();
       this.assertCurrentPathLimits(operator);
     }
 
@@ -6086,14 +6086,12 @@ class ReusablePathBuilder {
     }
   }
 
-  closePath(resetCurrentPoint: boolean): void {
+  closePath(): void {
     this.ensureCapacity(1);
     this.data[this.used++] = DRAW_CLOSE;
     this.verbs += 1;
-    if (resetCurrentPoint) {
-      this.currentX = this.subpathStartX;
-      this.currentY = this.subpathStartY;
-    }
+    this.currentX = this.subpathStartX;
+    this.currentY = this.subpathStartY;
   }
 
   private ensureCapacity(extra: number): void {
