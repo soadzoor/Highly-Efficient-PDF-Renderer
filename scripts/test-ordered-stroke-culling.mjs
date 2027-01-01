@@ -31,6 +31,25 @@ try {
   const line = (x0, x1) => `${x0} 50 m ${x1} 50 l S`;
   const wipeout = "1 g 20 20 60 60 re f";
 
+  // The grouping key alone cannot prove that the two strokes coincide.
+  for (const [reason, content] of [
+    ["diverging lines", ".01 w 1 1 m 90 1 l S 1 1 m 90 1.018 l S"],
+    ["distant endpoint", ".0001 w 4 4 m 0 .0005 l S 10000000000000 10000000000000 m 0 0 l S"],
+    ["two distant endpoints", ".0001 w 4 4 m 0 .0005 l S 10000000000000 10000000000000 m -10000000000000 -10000000000000 l S"],
+    ["parallel lines", ".01 w 1 1 m 90 1 l S 1 1.001 m 90 1.001 l S"],
+    ["partial overlap", ".01 w 1 1 m 90 1 l S 1.04 1 m 90.04 1 l S"],
+    ["narrower cover", "1 w 1 1 m 90 1 l S 1.0001 w 10 1 m 80 1 l S"],
+    ["different color", ".00004 G 1 w 10 1 m 80 1 l S 0 G 1 1 m 90 1 l S"]
+  ]) {
+    const scene = await compile(openPdf, content);
+    assert.equal(scene.segmentCount, 2, reason);
+    assert.equal(scene.discardedContainedCount, 0, reason);
+  }
+  {
+    const scene = await compile(openPdf, "1 w 80 80 m 20 20 l S 10 10 m 90 90 l S");
+    assert.equal(scene.discardedContainedCount, 1, "a reversed collinear subset remains removable");
+  }
+
   // A later identical stroke repaints the earlier one's pixels: the earlier
   // copy goes, so the line stays above the white wipeout painted in between.
   {

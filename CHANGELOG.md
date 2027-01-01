@@ -6,6 +6,10 @@ moves those notes into a dated version section and uses them for the GitHub Rele
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep distinct lines and partial overhangs that share a stroke containment search bin.
+
 ## [0.2.8] - 2026-12-20
 
 ### Changed
