@@ -16,6 +16,14 @@
  * share of the box, so the result is the whole box's averaged winding.
  */
 export const VECTOR_CELL_COVERAGE_GLSL = `
+// heprSegmentCoverage of a line. Calling that one with a constant flag makes
+// Direct3D's compiler expand the whole curve integral at each of the four
+// calls below before dropping it: about a second of every cold link.
+float heprLinePieceCoverage(vec4 line, vec4 box, float low, float high) {
+  return heprLineCoverage(vec2((line.x - box.x) * box.z, (line.y - box.y) * box.w),
+    vec2((line.z - box.x) * box.z, (line.w - box.y) * box.w), low, high);
+}
+
 float heprCellWinding(vec4 cells, vec2 origin, vec4 box, vec2 footprint) {
   float reach = 0.5 * max(footprint.x, footprint.y);
   float level = clamp(ceil(log2(max(reach / cells.z, 1.0)) / cells.w), 0.0, cells.y - 1.0);
@@ -60,14 +68,10 @@ float heprCellWinding(vec4 cells, vec2 origin, vec4 box, vec2 footprint) {
             vec4 l1 = heprCellFetchA(min(first + piece + 1, last));
             vec4 l2 = heprCellFetchA(min(first + piece + 2, last));
             vec4 l3 = heprCellFetchA(min(first + piece + 3, last));
-            cellWinding += heprSegmentCoverage(vec2(l0.x, l0.y), vec2(l0.x, l0.y), vec2(l0.z, l0.w), false,
-              part, rows.x, rows.y);
-            cellWinding += heprSegmentCoverage(vec2(l1.x, l1.y), vec2(l1.x, l1.y), vec2(l1.z, l1.w), false,
-              part, rows.x, piece + 1 < count ? rows.y : rows.x);
-            cellWinding += heprSegmentCoverage(vec2(l2.x, l2.y), vec2(l2.x, l2.y), vec2(l2.z, l2.w), false,
-              part, rows.x, piece + 2 < count ? rows.y : rows.x);
-            cellWinding += heprSegmentCoverage(vec2(l3.x, l3.y), vec2(l3.x, l3.y), vec2(l3.z, l3.w), false,
-              part, rows.x, piece + 3 < count ? rows.y : rows.x);
+            cellWinding += heprLinePieceCoverage(l0, part, rows.x, rows.y);
+            cellWinding += heprLinePieceCoverage(l1, part, rows.x, piece + 1 < count ? rows.y : rows.x);
+            cellWinding += heprLinePieceCoverage(l2, part, rows.x, piece + 2 < count ? rows.y : rows.x);
+            cellWinding += heprLinePieceCoverage(l3, part, rows.x, piece + 3 < count ? rows.y : rows.x);
           }
         } else if (count > 0) {
           vec4 nextA = heprCellFetchA(first);
