@@ -28,10 +28,20 @@ import {
   decodeU16DeltaColumnInto,
   encodeFixed512DeltaColumn,
   encodeRangeUint16,
-  encodeU16DeltaColumn,
   VarintCursor
 } from "./parsedDataVarint";
+import {
+  createPositionGrid,
+  POSITION_GRID_LIMIT,
+  positionFromGrid,
+  quantizeToGrid
+} from "./hepPositionGrid";
+import { decodeChainedSegments, encodeChainedSegments } from "./hepSegments";
 import type {
+  FillSegmentsExport,
+  FillSegmentsMeta,
+  GridStrokeGeometryMeta,
+  RangeStrokeGeometryMeta,
   TextureLayout,
   TextureComponentType,
   ParsedDataTextureEntry,
@@ -60,6 +70,8 @@ export const PARSED_DATA_RASTER_REPEAT_FORMAT_VERSION = 14;
 export const PARSED_DATA_SHARED_RASTER_FORMAT_VERSION = 15;
 /** Eligible unchanged JPEG 2000 images retain their original encoded pixels. */
 export const PARSED_DATA_JPX_FORMAT_VERSION = 16;
+/** Strokes and fills keep 1/512 unit positions at any scene size. */
+export const PARSED_DATA_POSITION_GRID_FORMAT_VERSION = 17;
 export const TEXT_INDEX_JSON_PATH = "text/text-index.json";
 export const TEXT_CHAR_MAP_PATH = "text/char-map.bin";
 export const TEXT_FALLBACK_PATH = "text/fallback-quads.d512";
@@ -87,11 +99,72 @@ export function decodeStrokeGeometry(encoded: StrokeGeometryExport): {
 } {
   const section = encoded.manifest;
   const segmentCount = section.segmentCount;
+  const { endpoints, primitiveMeta } = section.encoding === STROKE_GRID_ENCODING
+    ? decodeGridStrokes(encoded, section) : decodeRangeStrokes(encoded, section);
+
+  const primitiveBounds = derivePrimitiveBounds(endpoints, primitiveMeta, segmentCount);
+  if (section.clipBoundsFile) {
+    const clipBoundsBytes = encoded.clipBoundsBytes;
+    if (!clipBoundsBytes) {
+      throw new Error("HEP file is missing clipped stroke bounds.");
+    }
+    const expectedBytes = section.clippedSegmentCount! * 4 * Float32Array.BYTES_PER_ELEMENT;
+    if (clipBoundsBytes.byteLength !== expectedBytes) {
+      throw new Error("HEP file clipped stroke bounds have a length mismatch.");
+    }
+    const clipBounds = new Float32Array(clipBoundsBytes.buffer, clipBoundsBytes.byteOffset, clipBoundsBytes.byteLength / 4);
+    let clipIndex = 0;
+    for (let segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += 1) {
+      const offset = segmentIndex * 4;
+      const styleFlags = decodePackedStrokeStyleFlags(primitiveMeta[offset + 3]);
+      if ((styleFlags & STROKE_STYLE_FLAG_CLIPPED) === 0) continue;
+      if (clipIndex >= section.clippedSegmentCount!) {
+        throw new Error("HEP file clipped stroke count does not match its style flags.");
+      }
+      const clipOffset = clipIndex * 4;
+      const minX = clipBounds[clipOffset];
+      const minY = clipBounds[clipOffset + 1];
+      const maxX = clipBounds[clipOffset + 2];
+      const maxY = clipBounds[clipOffset + 3];
+      if (![minX, minY, maxX, maxY].every(Number.isFinite) ||
+          minX > maxX || minY > maxY) {
+        throw new Error("HEP file contains invalid clipped stroke bounds.");
+      }
+      primitiveBounds.set(clipBounds.subarray(clipOffset, clipOffset + 4), offset);
+      clipIndex += 1;
+    }
+    if (clipIndex !== section.clippedSegmentCount) {
+      throw new Error("HEP file clipped stroke count does not match its style flags.");
+    }
+  }
+
+  return { endpoints, primitiveMeta, primitiveBounds };
+}
+
+function decodeGridStrokes(encoded: StrokeGeometryExport, section: GridStrokeGeometryMeta): {
+  endpoints: Float32Array;
+  primitiveMeta: Float32Array;
+} {
+  const { segmentsA, segmentsB } = decodeChainedSegments("stroke segments", encoded.endpointsBytes,
+    section.segmentCount, POSITION_GRID_LIMIT, (quantized, axis) => positionFromGrid(quantized, section.grid, axis));
+  const styles = encoded.metaBytes;
+  if (styles.length !== section.segmentCount * 2) {
+    throw new Error("HEP file stroke meta stream is truncated.");
+  }
+  for (let i = 0; i < section.segmentCount; i += 1) {
+    segmentsB[i * 4 + 3] = unpackStrokeStyle(styles[i * 2] | (styles[i * 2 + 1] << 8));
+  }
+  return { endpoints: segmentsA, primitiveMeta: segmentsB };
+}
+
+/** Scene v9–v16 strokes: a separate uint16 range per start, end and control axis. */
+function decodeRangeStrokes(encoded: StrokeGeometryExport, section: RangeStrokeGeometryMeta): {
+  endpoints: Float32Array;
+  primitiveMeta: Float32Array;
+} {
+  const segmentCount = section.segmentCount;
   const endpoints = new Float32Array(segmentCount * 4);
   const primitiveMeta = new Float32Array(segmentCount * 4);
-  if (segmentCount === 0) {
-    return { endpoints, primitiveMeta, primitiveBounds: new Float32Array(0) };
-  }
   const endpointBytes = encoded.endpointsBytes;
   const metaBytes = encoded.metaBytes;
 
@@ -155,7 +228,7 @@ export function decodeStrokeGeometry(encoded: StrokeGeometryExport): {
     primitiveMeta[offset + 1] = endYFloat;
     primitiveMeta[offset + 2] = isQuad;
     const styleWord = metaBytes[ch3Start + i * 2] | (metaBytes[ch3Start + i * 2 + 1] << 8);
-    primitiveMeta[offset + 3] = (styleWord & 0x0fff) / 4095 + (styleWord >>> 12) * 2;
+    primitiveMeta[offset + 3] = unpackStrokeStyle(styleWord);
   }
 
   startX.expectEnd("stroke start-x column");
@@ -166,47 +239,13 @@ export function decodeStrokeGeometry(encoded: StrokeGeometryExport): {
   if (curvesSeen !== section.curveCount) {
     throw new Error(`HEP file stroke curve count mismatch (${curvesSeen} vs ${section.curveCount}).`);
   }
-
-  const primitiveBounds = derivePrimitiveBounds(endpoints, primitiveMeta, segmentCount);
-  if (section.clipBoundsFile) {
-    const clipBoundsBytes = encoded.clipBoundsBytes;
-    if (!clipBoundsBytes) {
-      throw new Error("HEP file is missing clipped stroke bounds.");
-    }
-    const expectedBytes = section.clippedSegmentCount! * 4 * Float32Array.BYTES_PER_ELEMENT;
-    if (clipBoundsBytes.byteLength !== expectedBytes) {
-      throw new Error("HEP file clipped stroke bounds have a length mismatch.");
-    }
-    const clipBounds = new Float32Array(clipBoundsBytes.buffer, clipBoundsBytes.byteOffset, clipBoundsBytes.byteLength / 4);
-    let clipIndex = 0;
-    for (let segmentIndex = 0; segmentIndex < segmentCount; segmentIndex += 1) {
-      const offset = segmentIndex * 4;
-      const styleFlags = decodePackedStrokeStyleFlags(primitiveMeta[offset + 3]);
-      if ((styleFlags & STROKE_STYLE_FLAG_CLIPPED) === 0) continue;
-      if (clipIndex >= section.clippedSegmentCount!) {
-        throw new Error("HEP file clipped stroke count does not match its style flags.");
-      }
-      const clipOffset = clipIndex * 4;
-      const minX = clipBounds[clipOffset];
-      const minY = clipBounds[clipOffset + 1];
-      const maxX = clipBounds[clipOffset + 2];
-      const maxY = clipBounds[clipOffset + 3];
-      if (![minX, minY, maxX, maxY].every(Number.isFinite) ||
-          minX > maxX || minY > maxY) {
-        throw new Error("HEP file contains invalid clipped stroke bounds.");
-      }
-      primitiveBounds.set(clipBounds.subarray(clipOffset, clipOffset + 4), offset);
-      clipIndex += 1;
-    }
-    if (clipIndex !== section.clippedSegmentCount) {
-      throw new Error("HEP file clipped stroke count does not match its style flags.");
-    }
-  }
-
-  return { endpoints, primitiveMeta, primitiveBounds };
+  return { endpoints, primitiveMeta };
 }
 
-const STROKE_ENDPOINTS_PATH = "geometry/stroke-endpoints.csq16";
+/** Stroke and fill segments on the v17 position grid. */
+export const STROKE_GRID_ENCODING = "grid-v1";
+const STROKE_SEGMENTS_PATH = "geometry/stroke-segments.grid";
+export const FILL_SEGMENTS_PATH = "geometry/fill-segments.grid";
 const STROKE_META_PATH = "geometry/stroke-meta.bin";
 const STROKE_CLIP_BOUNDS_PATH = "geometry/stroke-clip-bounds.f32";
 const STROKE_STYLE_FLAG_CLIPPED = 1 << 2;
@@ -235,6 +274,7 @@ function concatByteChunks(chunks: Uint8Array[]): Uint8Array {
 // Retain compact streams so re-encoding decoded curve/line mixtures cannot
 // change their per-channel ranges and introduce drift.
 export const preparedStrokeGeometry = new WeakMap<VectorScene, StrokeGeometryExport>();
+export const preparedFillSegments = new WeakMap<VectorScene, FillSegmentsExport>();
 export const preparedHepScenes = new WeakSet<VectorScene>();
 
 /**
@@ -252,6 +292,8 @@ export function prepareSceneForHepRendering(scene: VectorScene): VectorScene {
   }
   const encodedStrokes = buildStrokeGeometryExport(scene);
   const strokes = encodedStrokes ? decodeStrokeGeometry(encodedStrokes) : {};
+  const encodedFills = buildFillSegmentsExport(scene);
+  const fills = encodedFills ? decodeFillSegments(encodedFills.bytes, encodedFills.meta) : {};
   const quantizeTexture = (name: string, values: Float32Array, count: number): Float32Array => {
     const packed = packTextureForZip(name, values.subarray(0, count * 4), "interleaved");
     return readTexturePayloadAsFloat32(
@@ -275,13 +317,12 @@ export function prepareSceneForHepRendering(scene: VectorScene): VectorScene {
   };
   const prepared = optimizeVectorSceneTextGlyphs(Object.assign(Object.defineProperties({}, Object.getOwnPropertyDescriptors(scene)), {
     ...strokes,
+    ...fills,
     ...(scene.textGlyphSegmentCount > 0 ? quantizeGlyphSegments() : {}),
     // HEP v8 rounds clip endpoints too; use the same grid after page layout.
     ...(scene.clipPaths ? { clipPaths: scene.clipPaths.map(clip => ({
       ...clip, edges: quantizePositions(clip.edges, clip.edges.length / 4, 4)
     })) } : {}),
-    fillSegmentsA: quantizeTexture("fill-primitives-a", scene.fillSegmentsA, scene.fillSegmentCount),
-    fillSegmentsB: quantizeTexture("fill-primitives-b", scene.fillSegmentsB, scene.fillSegmentCount),
     textInstanceB: quantizePositions(scene.textInstanceB, scene.textInstanceCount, 2),
     textInstanceC: quantizeTexture("text-instance-c", scene.textInstanceC, scene.textInstanceCount),
     textIndex: scene.textIndex ? {
@@ -295,15 +336,18 @@ export function prepareSceneForHepRendering(scene: VectorScene): VectorScene {
   if (encodedStrokes) {
     preparedStrokeGeometry.set(prepared, encodedStrokes);
   }
+  if (encodedFills) {
+    preparedFillSegments.set(prepared, encodedFills);
+  }
   preparedHepScenes.add(prepared);
   return prepared;
 }
 
 /**
- * Stroke storage (retained in v7): uint16 range-quantized coordinates stored as chained
- * per-column zigzag-varint deltas (start chains to the previous end, end is
- * relative to its own start) plus a type bitset, a raw u16 packed style
- * column, and control-point deltas only for curve segments.
+ * Stroke storage (v17): chained segments on the position grid, a raw uint16
+ * packed style column, and float32 clip bounds for clipped strokes only. A
+ * scene loaded from an older HEP keeps its original sections, so stored LODs
+ * still match it.
  */
 export function buildStrokeGeometryExport(scene: VectorScene): StrokeGeometryExport | null {
   const prepared = preparedStrokeGeometry.get(scene);
@@ -315,61 +359,18 @@ export function buildStrokeGeometryExport(scene: VectorScene): StrokeGeometryExp
     return null;
   }
 
-  const endpointsSource = scene.endpoints.subarray(0, segmentCount * 4);
-  const metaSource = scene.primitiveMeta.subarray(0, segmentCount * 4);
-  const packedA = encodeUint16NormalizedRange(endpointsSource);
-  const packedB = encodeStrokePrimitiveBUint16(metaSource);
-  const aInts = new Uint16Array(packedA.data.buffer, packedA.data.byteOffset, packedA.data.byteLength / 2);
-  const bInts = new Uint16Array(packedB.data.buffer, packedB.data.byteOffset, packedB.data.byteLength / 2);
-
-  const startXColumn = new ByteWriter(segmentCount);
-  const startYColumn = new ByteWriter(segmentCount);
-  const endXColumn = new ByteWriter(segmentCount);
-  const endYColumn = new ByteWriter(segmentCount);
-  const bitset = new Uint8Array(Math.ceil(segmentCount / 8));
-  const ctrl = new ByteWriter(256);
+  const grid = createPositionGrid(scene);
+  const styles = new ByteWriter(segmentCount * 2);
   const clippedBounds: number[] = [];
-
-  let prevEndXInt = 0;
-  let prevEndYInt = 0;
-  let curveCount = 0;
   for (let i = 0; i < segmentCount; i += 1) {
     const offset = i * 4;
-    const sx = aInts[offset];
-    const sy = aInts[offset + 1];
-    const ex = bInts[offset];
-    const ey = bInts[offset + 1];
-    startXColumn.writeZigzagVarint(sx - prevEndXInt);
-    startYColumn.writeZigzagVarint(sy - prevEndYInt);
-    endXColumn.writeZigzagVarint(ex - sx);
-    endYColumn.writeZigzagVarint(ey - sy);
-    prevEndXInt = ex;
-    prevEndYInt = ey;
-
-    if (bInts[offset + 2] >= 1) {
-      bitset[Math.floor(i / 8)] |= 1 << (i & 7);
-      curveCount += 1;
-      // Predict the control point from DECODED floats so the reader's
-      // prediction reproduces this value bit-exactly.
-      const startXFloat = decodeRangeUint16(sx, packedA.min[0], packedA.max[0]);
-      const startYFloat = decodeRangeUint16(sy, packedA.min[1], packedA.max[1]);
-      const endXFloat = decodeRangeUint16(ex, packedB.min[0], packedB.max[0]);
-      const endYFloat = decodeRangeUint16(ey, packedB.min[1], packedB.max[1]);
-      const predictedX = encodeRangeUint16((startXFloat + endXFloat) * 0.5, packedA.min[2], packedA.max[2]);
-      const predictedY = encodeRangeUint16((startYFloat + endYFloat) * 0.5, packedA.min[3], packedA.max[3]);
-      ctrl.writeZigzagVarint(aInts[offset + 2] - predictedX);
-      ctrl.writeZigzagVarint(aInts[offset + 3] - predictedY);
-    }
-
-    const styleFlags = decodePackedStrokeStyleFlags(metaSource[offset + 3]);
-    if ((styleFlags & STROKE_STYLE_FLAG_CLIPPED) !== 0) {
+    const packedStyle = scene.primitiveMeta[offset + 3];
+    styles.writeUint16(packStrokeStyle(packedStyle));
+    if ((decodePackedStrokeStyleFlags(packedStyle) & STROKE_STYLE_FLAG_CLIPPED) !== 0) {
       if (scene.primitiveBounds.length < offset + 4) {
         throw new Error(`Clipped stroke ${i} has no clip bounds.`);
       }
-      const minX = scene.primitiveBounds[offset];
-      const minY = scene.primitiveBounds[offset + 1];
-      const maxX = scene.primitiveBounds[offset + 2];
-      const maxY = scene.primitiveBounds[offset + 3];
+      const [minX, minY, maxX, maxY] = scene.primitiveBounds.subarray(offset, offset + 4);
       if (![minX, minY, maxX, maxY].every(Number.isFinite) ||
           minX > maxX || minY > maxY) {
         throw new Error(`Clipped stroke ${i} has invalid clip bounds.`);
@@ -378,50 +379,52 @@ export function buildStrokeGeometryExport(scene: VectorScene): StrokeGeometryExp
     }
   }
 
-  const meta = new ByteWriter(bitset.length + segmentCount * 2 + ctrl.length);
-  meta.writeBytes(bitset);
-  for (let i = 0; i < segmentCount; i += 1) {
-    meta.writeUint16(bInts[i * 4 + 3]);
-  }
-  meta.writeBytes(ctrl.toUint8Array());
-
-  const columns = [
-    startXColumn.toUint8Array(),
-    startYColumn.toUint8Array(),
-    endXColumn.toUint8Array(),
-    endYColumn.toUint8Array()
-  ];
-  const clippedSegmentCount = clippedBounds.length / 4;
-  const clipBounds = clippedSegmentCount > 0
-    ? Float32Array.from(clippedBounds)
-    : null;
-
   return {
-    endpointsBytes: concatByteChunks(columns),
-    metaBytes: meta.toUint8Array(),
-    ...(clipBounds ? {
-      clipBoundsBytes: new Uint8Array(
-        clipBounds.buffer,
-        clipBounds.byteOffset,
-        clipBounds.byteLength
-      )
+    endpointsBytes: encodeChainedSegments("stroke segments", scene.endpoints, scene.primitiveMeta, segmentCount,
+      (value, axis) => quantizeToGrid(value, grid, axis)),
+    metaBytes: styles.toUint8Array(),
+    ...(clippedBounds.length > 0 ? {
+      clipBoundsBytes: new Uint8Array(Float32Array.from(clippedBounds).buffer)
     } : {}),
     manifest: {
-      endpointsFile: STROKE_ENDPOINTS_PATH,
+      encoding: STROKE_GRID_ENCODING,
+      endpointsFile: STROKE_SEGMENTS_PATH,
       metaFile: STROKE_META_PATH,
-      ...(clipBounds ? {
+      ...(clippedBounds.length > 0 ? {
         clipBoundsFile: STROKE_CLIP_BOUNDS_PATH,
-        clippedSegmentCount
+        clippedSegmentCount: clippedBounds.length / 4
       } : {}),
       segmentCount,
-      curveCount,
-      quantizationMin: [packedA.min[0], packedA.min[1], packedB.min[0], packedB.min[1]],
-      quantizationMax: [packedA.max[0], packedA.max[1], packedB.max[0], packedB.max[1]],
-      ctrlQuantizationMin: [packedA.min[2], packedA.min[3]],
-      ctrlQuantizationMax: [packedA.max[2], packedA.max[3]],
-      endpointColumnByteLengths: columns.map((column) => column.length)
+      grid
     }
   };
+}
+
+/** Fill outlines (v17) chain like glyph outlines, on the position grid. */
+export function buildFillSegmentsExport(scene: VectorScene): FillSegmentsExport | null {
+  const prepared = preparedFillSegments.get(scene);
+  if (prepared) {
+    return prepared;
+  }
+  const count = scene.fillSegmentCount;
+  if (count === 0) {
+    return null;
+  }
+  const grid = createPositionGrid(scene);
+  return {
+    bytes: encodeChainedSegments("fill segments", scene.fillSegmentsA, scene.fillSegmentsB, count,
+      (value, axis) => quantizeToGrid(value, grid, axis)),
+    meta: { file: FILL_SEGMENTS_PATH, segmentCount: count, grid }
+  };
+}
+
+export function decodeFillSegments(
+  bytes: Uint8Array,
+  meta: FillSegmentsMeta
+): Pick<VectorScene, "fillSegmentsA" | "fillSegmentsB"> {
+  const { segmentsA, segmentsB } = decodeChainedSegments("fill segments", bytes, meta.segmentCount,
+    POSITION_GRID_LIMIT, (quantized, axis) => positionFromGrid(quantized, meta.grid, axis));
+  return { fillSegmentsA: segmentsA, fillSegmentsB: segmentsB };
 }
 
 export function listSceneRasterLayers(scene: VectorScene): RasterLayer[] {
@@ -519,11 +522,8 @@ export function packTextureForZip(
   componentType: TextureComponentType;
   layout: TextureLayout;
   suffix: string;
-  quantizationMin?: number[];
-  quantizationMax?: number[];
   byteShuffle?: boolean;
   predictor?: "none" | "xor-delta-u32";
-  columnByteLengths?: number[];
 } {
   if (name === "text-instance-c") {
     return {
@@ -547,38 +547,6 @@ export function packTextureForZip(
     };
   }
 
-  if (name === "fill-primitives-a" || name === "fill-primitives-b") {
-    // Same q16 grid as before, stored as per-column zigzag-varint deltas:
-    // fill outlines chain segment to segment, so deltas stay tiny.
-    const packed = encodeUint16NormalizedRange(source);
-    const quantized = new Uint16Array(packed.data.buffer, packed.data.byteOffset, packed.data.byteLength / 2);
-    const itemCount = Math.floor(source.length / 4);
-    const columns: Uint8Array[] = [];
-    const columnByteLengths: number[] = [];
-    let totalBytes = 0;
-    for (let channel = 0; channel < 4; channel += 1) {
-      const column = encodeU16DeltaColumn(quantized, itemCount, 4, channel);
-      columns.push(column);
-      columnByteLengths.push(column.length);
-      totalBytes += column.length;
-    }
-    const data = new Uint8Array(totalBytes);
-    let byteOffset = 0;
-    for (const column of columns) {
-      data.set(column, byteOffset);
-      byteOffset += column.length;
-    }
-    return {
-      data,
-      componentType: "uint16-range-delta-columns",
-      layout: "interleaved",
-      suffix: ".q16dc",
-      quantizationMin: Array.from(packed.min),
-      quantizationMax: Array.from(packed.max),
-      columnByteLengths
-    };
-  }
-
   const bytes = textureLayout === "channel-major"
     ? encodeChannelMajorFloat32(source)
     : new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice();
@@ -599,90 +567,15 @@ function encodeNormalizedUint8(source: Float32Array): Uint8Array {
   return out;
 }
 
-function encodeUint16NormalizedRange(source: Float32Array): { data: Uint8Array; min: Float32Array; max: Float32Array } {
-  const itemCount = Math.floor(source.length / 4);
-  const min = new Float32Array([Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]);
-  const max = new Float32Array([Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]);
-
-  for (let i = 0; i < itemCount; i += 1) {
-    const offset = i * 4;
-    for (let channel = 0; channel < 4; channel += 1) {
-      const value = source[offset + channel];
-      if (!Number.isFinite(value)) {
-        continue;
-      }
-      min[channel] = Math.min(min[channel], value);
-      max[channel] = Math.max(max[channel], value);
-    }
-  }
-
-  for (let channel = 0; channel < 4; channel += 1) {
-    if (!Number.isFinite(min[channel]) || !Number.isFinite(max[channel])) {
-      min[channel] = 0;
-      max[channel] = 0;
-    }
-  }
-
-  const quantized = new Uint16Array(source.length);
-  for (let i = 0; i < itemCount; i += 1) {
-    const offset = i * 4;
-    for (let channel = 0; channel < 4; channel += 1) {
-      quantized[offset + channel] = encodeRangeUint16(source[offset + channel], min[channel], max[channel]);
-    }
-  }
-
-  return {
-    data: new Uint8Array(quantized.buffer),
-    min,
-    max
-  };
+function packStrokeStyle(value: number): number {
+  const packedStyle = Number.isFinite(value) ? value : 0;
+  const styleFlags = Math.min(15, Math.max(0, Math.floor(packedStyle / 2 + 1e-6)));
+  const alpha = clamp01(packedStyle - styleFlags * 2);
+  return (styleFlags << 12) | Math.round(alpha * 4095);
 }
 
-function encodeStrokePrimitiveBUint16(source: Float32Array): { data: Uint8Array; min: Float32Array; max: Float32Array } {
-  const itemCount = Math.floor(source.length / 4);
-  const min = new Float32Array([Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, 0, 0]);
-  const max = new Float32Array([Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, 1, 0]);
-
-  for (let i = 0; i < itemCount; i += 1) {
-    const offset = i * 4;
-    const x = source[offset];
-    const y = source[offset + 1];
-    if (Number.isFinite(x)) {
-      min[0] = Math.min(min[0], x);
-      max[0] = Math.max(max[0], x);
-    }
-    if (Number.isFinite(y)) {
-      min[1] = Math.min(min[1], y);
-      max[1] = Math.max(max[1], y);
-    }
-  }
-
-  for (let channel = 0; channel < 2; channel += 1) {
-    if (!Number.isFinite(min[channel]) || !Number.isFinite(max[channel])) {
-      min[channel] = 0;
-      max[channel] = 0;
-    }
-  }
-
-  const packed = new Uint16Array(source.length);
-  for (let i = 0; i < itemCount; i += 1) {
-    const offset = i * 4;
-    packed[offset] = encodeRangeUint16(source[offset], min[0], max[0]);
-    packed[offset + 1] = encodeRangeUint16(source[offset + 1], min[1], max[1]);
-    packed[offset + 2] = source[offset + 2] >= 0.5 ? 1 : 0;
-
-    const packedStyle = Number.isFinite(source[offset + 3]) ? source[offset + 3] : 0;
-    const styleFlags = Math.min(15, Math.max(0, Math.floor(packedStyle / 2 + 1e-6)));
-    const alpha = clamp01(packedStyle - styleFlags * 2);
-    const alphaBits = Math.round(alpha * 4095);
-    packed[offset + 3] = (styleFlags << 12) | alphaBits;
-  }
-
-  return {
-    data: new Uint8Array(packed.buffer),
-    min,
-    max
-  };
+function unpackStrokeStyle(packed: number): number {
+  return (packed & 0x0fff) / 4095 + (packed >>> 12) * 2;
 }
 
 export function readTexturePayloadAsFloat32(

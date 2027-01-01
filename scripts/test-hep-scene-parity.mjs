@@ -125,10 +125,11 @@ try {
   const blob = await buildHep(scene, options);
   const rawZip = await HepArchive.loadAsync(await blob.arrayBuffer());
   const rawManifest = JSON.parse(await rawZip.file("manifest.json").async("string"));
-  assert.equal(rawManifest.formatVersion, 9);
+  assert.equal(rawManifest.formatVersion, 17);
   assert.equal(rawManifest.lod.vector.precision, "lossless");
-  assert.equal(rawManifest.strokeGeometry.endpointsFile, "geometry/stroke-endpoints.csq16");
-  assert.equal(rawManifest.strokeGeometry.encoding, undefined, "keep the existing compact format");
+  assert.equal(rawManifest.strokeGeometry.encoding, "grid-v1");
+  assert.equal(rawManifest.fillSegments.segmentCount, 2);
+  assert.ok(!rawManifest.textures.some(texture => texture.name.startsWith("fill-primitives")), "store fills once");
   assert.equal(rawManifest.strokeGeometry.boundsFile, undefined, "do not add full float32 bounds");
   const loaded = await loadSceneFromHep(await blob.arrayBuffer());
   assertBuffersEqual(prepared, loaded, visualFields, "PDF vs original HEP");
@@ -203,14 +204,34 @@ try {
     [(_zip, manifest) => { delete manifest.strokeGeometry.clippedSegmentCount; }, /invalid strokeGeometry/],
     [(zip, manifest) => { zip.remove(manifest.strokeGeometry.endpointsFile); }, /missing v5 stroke geometry/],
     [(zip, manifest) => { zip.file(manifest.strokeGeometry.metaFile, new Uint8Array(4)); }, /truncated/],
+    [(_zip, manifest) => { manifest.strokeGeometry.grid.scale = 0; }, /invalid strokeGeometry/],
+    [(_zip, manifest) => { manifest.formatVersion = 16; }, /stroke geometry encoding requires HEP v17/],
+    [(_zip, manifest) => { manifest.formatVersion = 16; delete manifest.strokeGeometry; }, /Fill segments require HEP scene format v17/],
+    [(_zip, manifest) => { manifest.fillSegments.grid.scale = 1e-40; }, /invalid fillSegments/],
+    [(_zip, manifest) => { delete manifest.fillSegments.grid; }, /invalid fillSegments/],
+    [(_zip, manifest) => { manifest.scene.fillSegmentCount = 1; }, /fill segment count does not match/],
+    [(zip, manifest) => { zip.file(manifest.fillSegments.file, new Uint8Array([2, 0])); }, /Invalid HEP fill segments section/],
     [(zip, manifest) => { zip.remove(manifest.strokeGeometry.clipBoundsFile); }, /missing clipped stroke bounds/]
   ]) {
     await assert.rejects(loadSceneFromHep(await mutateArchive(mutate)), expectedError);
   }
 
-  // Hand-authored legacy v6 payload: one clipped quadratic, with integer
-  // coordinates on a [0, 65535] grid and chained zigzag-varint columns.
+  // Hand-authored v9 payload: one clipped quadratic stroke and one fill line,
+  // with integer coordinates on a [0, 65535] grid in zigzag-varint columns.
   const legacyBytes = await mutateArchive((zip, manifest) => {
+    manifest.formatVersion = 9;
+    delete manifest.fillSegments;
+    manifest.scene.fillSegmentCount = 1;
+    for (const [name, bytes] of [["a", [14, 18, 22, 26]], ["b", [22, 26, 0, 0]]]) {
+      manifest.textures.push({
+        name: `fill-primitives-${name}`, file: `textures/fill-primitives-${name}.q16dc`,
+        width: 1, height: 1, logicalItemCount: 1, logicalFloatCount: 4,
+        componentType: "uint16-range-delta-columns", layout: "interleaved",
+        quantizationMin: [0, 0, 0, 0], quantizationMax: [65535, 65535, 65535, 65535],
+        columnByteLengths: [1, 1, 1, 1]
+      });
+      zip.file(`textures/fill-primitives-${name}.q16dc`, new Uint8Array(bytes));
+    }
     manifest.strokeGeometry = {
       endpointsFile: "geometry/legacy.csq16",
       metaFile: "geometry/legacy.bin",
@@ -233,10 +254,17 @@ try {
   assert.deepEqual([...legacy.endpoints], [10, 20, 25, 60]);
   assert.deepEqual([...legacy.primitiveMeta], [30, 40, 1, 9]);
   assert.deepEqual([...legacy.primitiveBounds], [11, 22, 29, 50]);
-  const legacyReexport = await loadSceneFromHep(
-    await (await buildHep(legacy, options)).arrayBuffer()
-  );
-  assertBuffersEqual(legacyReexport, legacy, strokeFields, "legacy paths after re-export");
+  assert.deepEqual([...legacy.fillSegmentsA], [7, 9, 11, 13]);
+  assert.deepEqual([...legacy.fillSegmentsB], [11, 13, 0, 0]);
+  const legacyReexportBytes = await (await buildHep(legacy, options)).arrayBuffer();
+  const legacyReexportManifest = JSON.parse(await (await HepArchive.loadAsync(legacyReexportBytes))
+    .file("manifest.json").async("string"));
+  assert.equal(legacyReexportManifest.strokeGeometry.endpointsFile, "geometry/legacy.csq16",
+    "re-export older strokes unchanged so their stored LODs still match");
+  assert.equal(legacyReexportManifest.formatVersion, 17, "fills use the position grid");
+  const legacyReexport = await loadSceneFromHep(legacyReexportBytes);
+  assertBuffersEqual(legacyReexport, legacy, [...strokeFields, "fillSegmentsA", "fillSegmentsB"],
+    "legacy paths after re-export");
   const invalidLegacy = await HepArchive.loadAsync(legacyBytes);
   const invalidLegacyManifest = JSON.parse(await invalidLegacy.file("manifest.json").async("string"));
   delete invalidLegacyManifest.strokeGeometry.clippedSegmentCount;

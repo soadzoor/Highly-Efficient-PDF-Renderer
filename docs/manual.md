@@ -2190,14 +2190,16 @@ The builder accepts `signal` and `onProgress`, including LOD building, raster en
 container build progress. Browser and Node exports use the same format but may
 differ in encoded image bytes.
 
-The loader supports HEP containers v1–v4 with scene schemas v9–v16. Scene v13
+The loader supports HEP containers v1–v4 with scene schemas v9–v17. Scene v17
+stores strokes and fills on a fixed 1/512 unit grid, so their positions do not
+depend on the page size or page count. Scene v13
 stores repeated transparency wrappers and matching draw-run metadata compactly,
 preserving the original group boundaries and paint order exactly. Exports use it
 when repeated wrappers can share storage. Scene v14 stores compact raster repeat
 grids, v15 shares repeated raster sections, and v16 stores eligible original JPX
-streams in validated `HJP1` envelopes. Only exports using original JPX storage
-need a v16-capable reader; other exports keep the scene version required by their
-stored features, and older v9–v15 files remain supported. New exports use
+streams in validated `HJP1` envelopes. Exports with strokes or fills need a
+v17-capable reader; other exports keep the scene version required by their
+stored features, and older v9–v16 files remain supported. New exports use
 container v2 when an exact stroke-style palette saves space, or v3 when lossless
 integer encoding shrinks
 the existing vector LOD bytes. Connected clip outlines use v4 when endpoint

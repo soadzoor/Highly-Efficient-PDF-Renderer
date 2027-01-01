@@ -1,15 +1,16 @@
 # HEP container versions 1–4
 
 The `.hep` file is a binary container with MIME type `application/x-hep`. Container
-versions **1–4** wrap **scene schema versions 9–16**, recorded in
+versions **1–4** wrap **scene schema versions 9–17**, recorded in
 `manifest.json`. These version numbers evolve independently. The page-based v8
 document model is a different thing; it is not this container's scene schema.
-Readers support all four container versions and scene v9–v16; files using older
-scene schemas must be regenerated from their original PDF. Writers use scene
-v16 for retained original JPEG 2000 images, v15 when repeated raster images share
-one section, v14 for compact raster repeat grids, v13 when repeated paint-group
-metadata is compacted, v12 for transposed binary runs, v10 for plain packed
-monochrome rasters, otherwise v9. Legacy v11 JBIG2
+Readers support all four container versions and scene v9–v17; files using older
+scene schemas must be regenerated from their original PDF. Writers use scene v17
+for strokes and fills, except strokes re-exported from an older file. Without
+them, writers use v16 for retained original JPEG 2000 images, v15 when repeated
+raster images share one section, v14 for compact raster repeat grids, v13 when
+repeated paint-group metadata is compacted, v12 for transposed binary runs, v10
+for plain packed monochrome rasters, otherwise v9. Legacy v11 JBIG2
 streams remain readable. Readers need support for
 the scene version used by the file. Container repacking preserves section bytes
 and does not upgrade a scene or restore omitted layers.
@@ -295,7 +296,7 @@ decimal text.
 | `clipPaths` | `{file, count, edgeCount}` | `geometry/clip-paths.d512` |
 | `drawRuns` | `{file, count, encoding?}` | `geometry/draw-runs.varint` |
 | `paintGraph` | `{file, rootCount, encoding?}` | `geometry/paint-graph.varint` |
-| `rasterLayers` (v9–v16) | `{file, count, atlasCount, repeats?}` | `geometry/raster-layers.varint` |
+| `rasterLayers` (v9–v17) | `{file, count, atlasCount, repeats?}` | `geometry/raster-layers.varint` |
 | `rasterLayers.repeats` (v14) | `{file, count, translationCount}` | `geometry/raster-repeats.f64` |
 
 Every integer is an unsigned LEB128 varint unless described as zigzag, which is
@@ -582,6 +583,37 @@ The writer bounds preprocessing memory and falls back to v10 packed storage if
 the run section is not smaller than the plain palette-plus-packed section.
 Reload allocates only the canonical packed output and a small block scratch
 buffer. Monochrome exports are lossless and avoid full RGBA expansion.
+
+### Stroke and fill positions
+
+Scene v17 stores strokes and fills as integers on a position grid, described by
+`grid: { "origin": [x, y], "scale": n }` in each section's manifest entry. A
+coordinate decodes as `origin + q / scale` in float64, then rounds to float32.
+`q` lies in `0..2^30 - 1`.
+
+Strokes and fills of a scene share one grid. `scale` is normally 512 and every
+origin is a multiple of the step, so strokes, fills, clip edges and text origins
+share the same 1/512 positions, on any page size and in any page grid. If neither
+the page nor its strokes and fills reach 128 units across, `scale` is a larger
+power of two that keeps at least 65,535 steps across them. The page counts only in
+directions its strokes and fills extend in. Extents above about two million units use
+a smaller one that keeps `q` in range. Details thinner than one step can collapse.
+
+| Entry | Descriptor | Sections |
+| --- | --- | --- |
+| `strokeGeometry` | `{encoding: "grid-v1", endpointsFile, metaFile, segmentCount, grid, clipBoundsFile?, clippedSegmentCount?}` | `geometry/stroke-segments.grid`, `geometry/stroke-meta.bin`, `geometry/stroke-clip-bounds.f32` |
+| `fillSegments` | `{file, segmentCount, grid}` | `geometry/fill-segments.grid` |
+
+Both `.grid` sections use the chained segment layout of
+[glyph outlines](#text-glyph-outlines-and-origins), with the grid above in place
+of a uint16 range. `geometry/stroke-meta.bin` is one uint16 per stroke: opacity in
+bits 0–11 as `value / 4095`, and style flags in bits 12–15.
+
+Scene v9–v16 files spread 65,535 steps over the whole scene, with a separate
+range for each stroke column and fill channel: an omitted `encoding` selects that
+stroke layout, and fills are the textures `fill-primitives-a` and
+`fill-primitives-b`. Re-exporting such a file keeps its stroke sections, which
+its stored LODs refer to, and moves its fills to the grid.
 
 ### Text glyph outlines and origins
 

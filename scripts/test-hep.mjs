@@ -519,7 +519,7 @@ async function run() {
 
     const sourceZipArchive = await HepArchive.loadAsync(sourceZipBytes);
     const sourceManifest = JSON.parse(await sourceZipArchive.file("manifest.json").async("string"));
-    assert.equal(sourceManifest.formatVersion, 9, "new scenes use the v9 HEP schema");
+    assert.equal(sourceManifest.formatVersion, 17, "scenes with strokes or fills use the v17 HEP schema");
     for (const unsupportedVersion of [5, 6, 7, 8]) {
       const incompatibleZip = await HepArchive.loadAsync(sourceZipBytes);
       const incompatibleManifest = {
@@ -966,7 +966,7 @@ async function run() {
     });
     const photoOverlayZip = await readZip(photoOverlayZipBlob);
     const photoOverlayManifest = JSON.parse(await photoOverlayZip.file("manifest.json").async("string"));
-    assert.equal(photoOverlayManifest.formatVersion, 9);
+    assert.equal(photoOverlayManifest.formatVersion, 17);
     assert.equal(photoOverlayManifest.scene.gradientCount, 1);
     assert.equal(photoOverlayManifest.scene.gradientFillPathCount, photoOverlayScene.gradientFillPathCount);
     assert.equal(photoOverlayManifest.scene.gradientFillSegmentCount, photoOverlayScene.gradientFillSegmentCount);

@@ -208,7 +208,7 @@ try {
     const bytes = await (await buildHep(scene, writeOptions)).arrayBuffer();
     const archive = await HepArchive.loadAsync(bytes);
     const manifest = JSON.parse(await archive.file("manifest.json").async("string"));
-    assert.equal(manifest.formatVersion, 13);
+    assert.equal(manifest.formatVersion, 17);
     assert.equal(manifest.scene.paintGraph.encoding, "group-runs-v1");
     assert.equal(manifest.scene.drawRuns.encoding, "grouped-v1");
     const loaded = await loadSceneFromHep(bytes);
@@ -246,11 +246,21 @@ try {
     const bytes = await (await buildHep(scene, writeOptions)).arrayBuffer();
     const archive = await HepArchive.loadAsync(bytes);
     const manifest = JSON.parse(await archive.file("manifest.json").async("string"));
-    assert.equal(manifest.formatVersion, 9, "ordinary exports keep their existing scene schema");
+    assert.equal(manifest.formatVersion, 17);
     assert.equal(manifest.scene.paintGraph.encoding, undefined);
     assert.equal(manifest.scene.drawRuns.encoding, undefined);
     for (const version of [9, 10, 11, 12]) {
-      const loaded = await loadSceneFromHep(await rewritten(bytes, manifest => { manifest.formatVersion = version; }));
+      const loaded = await loadSceneFromHep(await rewritten(bytes, (manifest, archive) => {
+        manifest.formatVersion = version;
+        // Scenes before v17 store stroke columns in uint16 ranges.
+        const { segmentCount, metaFile, endpointsFile } = manifest.strokeGeometry;
+        const zeros = [0, 0, 0, 0], lengths = zeros.map(() => segmentCount);
+        manifest.strokeGeometry = { segmentCount, metaFile, endpointsFile, curveCount: 0,
+          quantizationMin: zeros, quantizationMax: zeros, ctrlQuantizationMin: [0, 0], ctrlQuantizationMax: [0, 0],
+          endpointColumnByteLengths: lengths };
+        archive.file(endpointsFile, new Uint8Array(segmentCount * 4));
+        archive.file(metaFile, new Uint8Array(Math.ceil(segmentCount / 8) + segmentCount * 2));
+      }));
       assert.deepEqual(loaded.drawRuns, scene.drawRuns, `scene v${version} draw runs remain readable`);
       assert.deepEqual(loaded.paintGraph, scene.paintGraph, `scene v${version} paint graph remains readable`);
     }

@@ -71,11 +71,13 @@ import {
   PARSED_DATA_RASTER_REPEAT_FORMAT_VERSION,
   PARSED_DATA_SHARED_RASTER_FORMAT_VERSION,
   PARSED_DATA_JPX_FORMAT_VERSION,
+  PARSED_DATA_POSITION_GRID_FORMAT_VERSION,
   TEXT_INDEX_JSON_PATH,
   TEXT_CHAR_MAP_PATH,
   TEXT_FALLBACK_PATH,
   TEXT_OPTIONAL_CONTENT_PATH,
   buildStrokeGeometryExport,
+  buildFillSegmentsExport,
   packTextureForZip
 } from "./hepShared";
 import type {
@@ -194,6 +196,9 @@ export async function buildHepBlobForLayout(
     }
   }
 
+  const fillSegments = buildFillSegmentsExport(scene);
+  if (fillSegments) archive.file(fillSegments.meta.file, fillSegments.bytes);
+
   // Scene structure sections. Their manifest entries are descriptors only, so a
   // clip-heavy page no longer prints tens of thousands of coordinates as JSON.
   let clipPathsManifest: { file: string; count: number; edgeCount: number } | undefined;
@@ -254,7 +259,8 @@ export async function buildHepBlobForLayout(
   reportBuildProgress(hepBuildStart, { stage: "hep-build" });
 
   const manifest = {
-    formatVersion: rasterLayersManifest?.jpx ? PARSED_DATA_JPX_FORMAT_VERSION :
+    formatVersion: strokeGeometryExport?.manifest.encoding || fillSegments ? PARSED_DATA_POSITION_GRID_FORMAT_VERSION :
+      rasterLayersManifest?.jpx ? PARSED_DATA_JPX_FORMAT_VERSION :
       rasterLayersManifest?.shared ? PARSED_DATA_SHARED_RASTER_FORMAT_VERSION :
       rasterRepeats ? PARSED_DATA_RASTER_REPEAT_FORMAT_VERSION :
       paintGraphExport?.repeatedGroups ? PARSED_DATA_GROUP_RUN_FORMAT_VERSION :
@@ -266,6 +272,7 @@ export async function buildHepBlobForLayout(
     sourcePdfByteLength,
     generatedAt: new Date().toISOString(),
     strokeGeometry: strokeGeometryExport?.manifest,
+    fillSegments: fillSegments?.meta,
     textInstances: textInstancesExport?.manifest,
     textGlyphSegments: textGlyphSegmentsManifest,
     gradientLut: gradientLutByteLength > 0
@@ -343,11 +350,8 @@ export async function buildHepBlobForLayout(
       channels: 4,
       componentType: entry.componentType,
       layout: entry.layout,
-      quantizationMin: entry.quantizationMin,
-      quantizationMax: entry.quantizationMax,
       byteShuffle: entry.byteShuffle === true,
       predictor: entry.predictor ?? "none",
-      columnByteLengths: entry.columnByteLengths,
       logicalItemCount: entry.logicalItemCount,
       logicalFloatCount: entry.logicalFloatCount,
       byteLength: entry.data.byteLength,
@@ -854,8 +858,6 @@ function buildTextureExportEntries(scene: VectorScene, sceneStats: SceneTextureS
     createTextureExportEntry("fill-path-meta-a", scene.fillPathMetaA, sceneStats.fillPathTextureWidth, sceneStats.fillPathTextureHeight, scene.fillPathCount, textureLayout),
     createTextureExportEntry("fill-path-meta-b", scene.fillPathMetaB, sceneStats.fillPathTextureWidth, sceneStats.fillPathTextureHeight, scene.fillPathCount, textureLayout),
     createTextureExportEntry("fill-path-meta-c", scene.fillPathMetaC, sceneStats.fillPathTextureWidth, sceneStats.fillPathTextureHeight, scene.fillPathCount, textureLayout),
-    createTextureExportEntry("fill-primitives-a", scene.fillSegmentsA, sceneStats.fillSegmentTextureWidth, sceneStats.fillSegmentTextureHeight, scene.fillSegmentCount, textureLayout),
-    createTextureExportEntry("fill-primitives-b", scene.fillSegmentsB, sceneStats.fillSegmentTextureWidth, sceneStats.fillSegmentTextureHeight, scene.fillSegmentCount, textureLayout),
     // Stroke endpoints/meta live in the v5 strokeGeometry section. Ordinary
     // bounds are derived on load; sparse semantic clip bounds live alongside
     // that section only when clipped strokes exist.
@@ -911,11 +913,8 @@ function createTextureExportEntry(
     data: packed.data,
     componentType: packed.componentType,
     layout: packed.layout,
-    quantizationMin: packed.quantizationMin,
-    quantizationMax: packed.quantizationMax,
     byteShuffle: packed.byteShuffle,
-    predictor: packed.predictor,
-    columnByteLengths: packed.columnByteLengths
+    predictor: packed.predictor
   };
 }
 

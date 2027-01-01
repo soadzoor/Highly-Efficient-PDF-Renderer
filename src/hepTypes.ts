@@ -1,4 +1,5 @@
 import type { HepLodOptions } from "./hepLod";
+import type { PositionGrid } from "./hepPositionGrid";
 import type { LoadProgressCallback } from "./loadProgress";
 import type { VectorScene } from "./pdfVectorExtractor";
 
@@ -12,11 +13,8 @@ export interface ExportTextureEntry {
   data: Uint8Array;
   componentType: TextureComponentType;
   layout: TextureLayout;
-  quantizationMin?: number[];
-  quantizationMax?: number[];
   byteShuffle?: boolean;
   predictor?: "none" | "xor-delta-u32";
-  columnByteLengths?: number[];
 }
 
 export interface SceneTextureStats {
@@ -140,6 +138,7 @@ export interface ParsedDataManifest {
   textures?: ParsedDataTextureEntry[];
   textIndex?: unknown;
   strokeGeometry?: unknown;
+  fillSegments?: unknown;
   textInstances?: unknown;
   textGlyphSegments?: unknown;
   gradientLut?: unknown;
@@ -187,18 +186,42 @@ export interface TextIndexPageEntry {
   fallbackCount?: unknown;
 }
 
-export interface StrokeGeometrySectionMeta {
+interface StrokeGeometryFiles {
   endpointsFile: string;
   metaFile: string;
   clipBoundsFile?: string;
   clippedSegmentCount?: number;
   segmentCount: number;
+}
+
+/** Scene v17 strokes: chained segments on the position grid. */
+export interface GridStrokeGeometryMeta extends StrokeGeometryFiles {
+  encoding: "grid-v1";
+  grid: PositionGrid;
+}
+
+/** Scene v9–v16 strokes: uint16 ranges per column. */
+export interface RangeStrokeGeometryMeta extends StrokeGeometryFiles {
+  encoding?: undefined;
   curveCount: number;
   quantizationMin: number[];
   quantizationMax: number[];
   ctrlQuantizationMin: number[];
   ctrlQuantizationMax: number[];
   endpointColumnByteLengths: number[];
+}
+
+export type StrokeGeometrySectionMeta = GridStrokeGeometryMeta | RangeStrokeGeometryMeta;
+
+export interface FillSegmentsMeta {
+  file: string;
+  segmentCount: number;
+  grid: PositionGrid;
+}
+
+export interface FillSegmentsExport {
+  bytes: Uint8Array;
+  meta: FillSegmentsMeta;
 }
 
 export interface TextInstancesSectionMeta {

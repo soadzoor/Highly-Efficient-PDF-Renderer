@@ -211,6 +211,7 @@ export const fastTests = [
   "hep-lod",
   "hep-lod-point-recipes",
   "hep-scene-parity",
+  "hep-position-grid",
   "hep-lod-export-memory",
   "hep-lod-repack-budget",
   "hep-lod-examples",
